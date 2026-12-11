@@ -1,12 +1,14 @@
 #include "saves/restore.hpp"
 
 #include <cinttypes>
+#include <cstdlib>
 #include <set>
 
 #include "accounts/accounts.hpp"
 #include "core/fs.hpp"
 #include "core/util.hpp"
 #include "saves/garlic_core.h"
+#include "sync_profiles.hpp"
 #include "sqlite3.h"
 
 namespace pbc::saves {
@@ -76,13 +78,16 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
     } else {
     if (!fs::read(fs::host(fs::join(req.bundle, "manifest.json")), text) || !Json::parse(text, m)) return fail("bad_bundle", "manifeste illisible");
     if (!fs::exists(fs::host(fs::join(req.bundle, "complete")))) return fail("bad_bundle", "sauvegarde incomplète");
+    unsigned sources = 0;
     for (const auto& c : m["components"].items()) {
         const Json& meta = c["meta"];
         const std::string fmt = meta["format"].as_string();
-        if (fmt != "ps5-savedata" && fmt != "ps4-savedata") continue;
+        if (c["part"].as_string() != "save" || (fmt != "ps5-savedata" && fmt != "ps4-savedata")) continue;
         const std::string src_uid = meta["user_id"].as_string();
         const std::string tid = m["item"]["title_id"].as_string();
         if (!req.title_id.empty() && req.title_id != tid) continue;
+        if (!sync_profiles::valid_user(src_uid)) return fail("source_profile", "invalid save source profile");
+        if (++sources > 1) return fail("source_profile", "choose one source profile and save format");
         add_dir(fs::join(req.bundle, std::string("data/save/") + (fmt == "ps4-savedata" ? "ps4/" : "ps5/") + src_uid + "/" + tid + "/images"), tid);
     }
     }
@@ -93,8 +98,12 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
     bool seen = false;
     for (const auto& a : accounts::list()) if (a.user_id == req.user_id) { seen = true; target_aid = a.account_id; }
     if (!seen) return fail("no_user", "compte " + req.user_id + " introuvable sur la console");
-    if (target_aid.empty() || target_aid.find_first_not_of("0x") == std::string::npos)
+    const std::string target_account = sync_profiles::normalized_account(target_aid);
+    if (target_account.empty())
         return fail("no_account_id", "le compte cible n'a pas d'identifiant : activez-le d'abord (sinon le jeu verrait une sauvegarde corrompue)");
+
+    const auto selected_account = static_cast<std::uint64_t>(std::strtoull(target_account.c_str(), nullptr, 16));
+    const auto selected_user = static_cast<std::uint32_t>(std::strtoul(req.user_id.c_str(), nullptr, 16));
 
     // 3. Jeu fermé.
     std::set<std::string> titles;
@@ -131,13 +140,13 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
             return fail("import", i.name + " : lecture de l'image impossible (" + err + ")");
         }
         const std::string dir = i.name.substr(6);
-        if (pre.sfo_zeroed || pre.title_id != i.title_id || pre.dir_name != dir || !pre.user_account_known || !pre.user_account_id) {
+        if (pre.sfo_zeroed || pre.title_id != i.title_id || pre.dir_name != dir || !pre.user_account_known || pre.user_account_id != selected_account) {
             gc_unmount();
             return fail("preflight", i.name + " : vérification refusée (titre " + pre.title_id + ", dossier " + pre.dir_name + ", param.sfo " +
                         (pre.sfo_zeroed ? "à zéro" : "lu") + ", compte cible " + hex16(pre.user_account_id) + ")");
         }
         if (req.check_only) {
-            gc_unmount();
+            if (gc_unmount() != 0) return fail("unmount", i.name + " : save unmount failed");
             Json one = Json::object();
             one.set("title_id", i.title_id);
             one.set("name", i.name);
@@ -162,9 +171,10 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
             }
         }
         gc_finish_info fin{};
-        if (gc_import_finish(req.user_id.c_str(), nullptr, &fin, err, sizeof err) != 0 || fin.sfo_zeroed) {
+        if (gc_import_finish(req.user_id.c_str(), nullptr, &fin, err, sizeof err) != 0 || fin.sfo_zeroed ||
+            fin.owner_result || fin.account_id != selected_account || !fin.db_ok || fin.warning[0]) {
             gc_unmount();
-            return fail("finish", i.name + " : import non terminé (" + err + ")");
+            return fail("finish", i.name + " : " + (err[0] ? std::string(err) : fin.warning[0] ? std::string(fin.warning) : "ownership or save database verification failed"));
         }
         if (fin.warning[0]) log("restore-save warning name=%s %s", i.name.c_str(), fin.warning);
         Json one = Json::object();
@@ -192,8 +202,9 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
         const std::string installed = fs::join(fs::join("/user/home", req.user_id), std::string(i.ps4 ? "savedata/" : "savedata_prospero/") + i.title_id + "/" + i.name);
         gc_mount_info mnt{};
         const bool ok = gc_mount_save(fs::host(installed).c_str(), &mnt, err, sizeof err) == 0;
-        gc_unmount();
-        if (!ok || mnt.sfo_zeroed || !mnt.sfo_ok || !mnt.files || !mnt.account_id)
+        const bool unmounted = gc_unmount() == 0;
+        if (!ok || !unmounted || mnt.sfo_zeroed || !mnt.sfo_ok || !mnt.files || mnt.account_id != selected_account ||
+            !mnt.owner_fields_known || mnt.user_id != selected_user)
             return fail("verify", i.name + " : vérification au montage refusée" + (ok ? std::string() : " (" + std::string(err) + ")"));
         ids.insert(mnt.account_id);
         ++verified;

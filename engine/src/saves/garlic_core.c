@@ -87,6 +87,7 @@ int gc_running_title(char out[16]) { out[0] = 0; return 0; }
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -107,8 +108,8 @@ int sceFsTransactionSaveDataReadParam(const char *path, void *buf, uint32_t size
 int sceFsTransactionSaveDataWriteParam(const char *path, const void *buf, uint32_t size);
 int sceSystemServiceGetAppIdOfRunningBigApp(void);
 void sceLncUtilGetAppTitleId(unsigned int app_id, char *title_id);
-int sceRegMgrGetBin(int, void *, size_t);
-int sceRegMgrGetStr(int, char *, size_t);
+int sceUserServiceInitialize(const void *);
+int sceUserServiceGetNpAccountId(int, uint64_t *);
 
 #define BUF_SIZE        (512 * 1024)
 #define MAX_PATH_LEN    1024
@@ -180,34 +181,22 @@ static void elevate(void) {
     setuid(0);
 }
 
-/* ── Compte du registre (main.c l. 215) ──────────────────────────── */
+static void initialize_user_service(void) { (void)sceUserServiceInitialize(NULL); }
+
+/* PBC: display names and registry slots cannot identify the selected local user. */
 static int get_account_id_for_user(const char *uid_hex, uint64_t *account_id) {
-    char upath[MAX_PATH_LEN];
-    snprintf(upath, sizeof(upath), "/user/home/%s/username.dat", uid_hex);
-    char username[17] = {0};
-    int fd = open(upath, O_RDONLY);
-    if (fd >= 0) {
-        if (read(fd, username, 16) < 0) username[0] = 0;
-        username[16] = 0;
-        close(fd);
-    }
-    if (!username[0]) return -1;
-    for (int i = 1; i <= 16; i++) {
-        int key_name = (i - 1) * 65536 + 125829632;
-        char reg_name[32] = {0};
-        if (sceRegMgrGetStr(key_name, reg_name, sizeof(reg_name)) < 0) continue;
-        if (!reg_name[0]) continue;
-        if (strcmp(username, reg_name) == 0) {
-            int key_aid = (i - 1) * 65536 + 125830400;
-            uint64_t aid = 0;
-            if (sceRegMgrGetBin(key_aid, &aid, sizeof(aid)) < 0) return -1;
-            logprintf("registre : utilisateur '%s' = compte %d, aid=%llx", username, i, (unsigned long long)aid);
-            *account_id = aid;
-            return 0;
-        }
-    }
-    logprintf("registre : aucun compte pour l'utilisateur '%s'", username);
-    return -1;
+    if (!account_id) return -1;
+    *account_id = 0;
+    if (!uid_hex || strlen(uid_hex) != 8 || strspn(uid_hex, "0123456789abcdefABCDEF") != 8) return -1;
+    static pthread_once_t initialized = PTHREAD_ONCE_INIT;
+    if (pthread_once(&initialized, initialize_user_service) != 0) return -1;
+    _Alignas(8) unsigned char buffer[512] = {0};
+    const int result = sceUserServiceGetNpAccountId((int)strtoul(uid_hex, NULL, 16), (uint64_t *)buffer);
+    uint64_t id = 0;
+    if (result == 0) memcpy(&id, buffer, sizeof(id));
+    if (result != 0 || !id) return -1;
+    *account_id = id;
+    return 0;
 }
 
 /* ── Fichiers (main.c l. 1470, 2771) ─────────────────────────────── */
@@ -328,11 +317,16 @@ static int parse_sfo_mem(const uint8_t *buf, size_t size, sfo_info_t *info) {
             memcpy(&info->blocks, val, 4);
         else if (strcmp(key, "PARAMS") == 0 || strcmp(key, "USER_PARAM") == 0) {
             if (n >= 4) memcpy(&info->user_param, val, 4);
+            if (strcmp(key, "PARAMS") == 0 && n >= 8 && !info->uid_offset) {
+                memcpy(&info->user_id, val + 4, 4); info->uid_offset = (uint32_t)val_pos + 4;
+            }
         }
-        else if (strcmp(key, "ACCOUNT_ID") == 0 && n >= 8)
-            memcpy(&info->account_id, val, 8);
-        else if (strcmp(key, "USER_ID") == 0 && n >= 4)
-            memcpy(&info->user_id, val, 4);
+        else if (strcmp(key, "ACCOUNT_ID") == 0 && n >= 8) {
+            memcpy(&info->account_id, val, 8); info->aid_offset = (uint32_t)val_pos;
+        }
+        else if (strcmp(key, "USER_ID") == 0 && n >= 4) {
+            memcpy(&info->user_id, val, 4); info->uid_offset = (uint32_t)val_pos;
+        }
         else if (strcmp(key, "FORMAT") == 0)
             snprintf(info->format, sizeof(info->format), "%.*s", (int)n, (const char *)val);
         else if (strcmp(key, "SAVEDATA_LIST_PARAM") == 0 && n >= 4) {
@@ -711,11 +705,12 @@ static int do_mount(const char *path, const char *mount_point, uint8_t key[0x20]
 }
 
 static int unmount_save(void) {
-    if (!g_mounted) return -1;
+    if (!g_mounted) return 0;
     UmountOpt uopt;
     memset(&uopt, 0, sizeof(uopt));
     sceFsInitUmountSaveDataOpt(&uopt);
-    sceFsUmountSaveData(&uopt, g_mount_point, 0, 0);
+    int ret = sceFsUmountSaveData(&uopt, g_mount_point, 0, 0);
+    if (ret < 0) return ret;
     sync();
     /* PBC : Garlic recopie ici la copie de travail sur la sauvegarde d'origine (édition). Le moteur ne fait
      * que relire : la copie est supprimée, l'original n'est jamais réécrit. */
@@ -731,7 +726,7 @@ static int unmount_save(void) {
 }
 
 static int mount_by_path_at(const char *path, const char *mount_point, int track, char *err, size_t errsz) {
-    if (track && g_mounted) unmount_save();
+    if (track && g_mounted && unmount_save() < 0) { set_err(err, errsz, "previous save could not be unmounted"); return -1; }
     const char *bname = strrchr(path, '/');
     bname = bname ? bname + 1 : path;
     int is_ps4 = image_is_ps4(path);
@@ -862,19 +857,25 @@ static const char *import_owner_warning(int result) {
 }
 
 /* ── Démarrage : montages laissés par une exécution précédente (main.c l. 9456) ── */
-static void init_once(void) {
+static int init_once(void) {
     static int done = 0;
-    if (done) return;
-    done = 1;
+    if (done) return 0;
     struct stat st0;
     const char *points[] = {PBC_MNT_SD, PBC_MNT_OWNER};
     for (int i = 0; i < 2; i++) {
-        if (stat(points[i], &st0) != 0) continue;
+        if (stat(points[i], &st0) != 0) { if (errno == ENOENT) continue; return -1; }
+        struct statfs mounted;
+        if (statfs(points[i], &mounted) != 0 || !memchr(mounted.f_mntonname, 0, sizeof(mounted.f_mntonname)) || mounted.f_mntonname[0] != '/') return -1;
+        if (strcmp(mounted.f_mntonname, points[i]) != 0) continue;
         UmountOpt u0;
         memset(&u0, 0, sizeof(u0));
         sceFsInitUmountSaveDataOpt(&u0);
-        if (sceFsUmountSaveData(&u0, points[i], 0, 0) == 0) logprintf("démarrage : sauvegarde restée montée sur %s démontée", points[i]);
+        if (sceFsUmountSaveData(&u0, points[i], 0, 0) < 0) return -1;
+        if (statfs(points[i], &mounted) != 0 || strcmp(mounted.f_mntonname, points[i]) == 0) return -1;
+        logprintf("démarrage : sauvegarde restée montée sur %s démontée", points[i]);
     }
+    done = 1;
+    return 0;
 }
 
 static int valid_uid(const char *uid_hex) {
@@ -902,10 +903,10 @@ int gc_import_encrypted(const char *image_path, const char *key_path_or_null, in
     if (err && errsz) err[0] = 0;
     if (!image_path || !valid_uid(uid_hex)) { set_err(err, errsz, "paramètres invalides"); return -1; }
     pthread_mutex_lock(&g_mtx);
-    init_once();
     creds_save();
     int rc = -1;
-    if (g_mounted) unmount_save();
+    if (init_once() < 0) { set_err(err, errsz, "previous mount state is unknown; working files retained"); goto out; }
+    if (g_mounted && unmount_save() < 0) { set_err(err, errsz, "previous save could not be unmounted"); goto out; }
     recursive_mkdir(PBC_WORK); mkdir_0777(PBC_WORK);
     /* PBC : l'image vient du backup au lieu du corps de la requête HTTP. */
     const char *tmp = ps4 ? TMP_PS4 : TMP_PS5;
@@ -948,12 +949,12 @@ int gc_import_encrypted(const char *image_path, const char *key_path_or_null, in
         goto out;
     }
     if (sfo_ret < 0) {
-        unmount_save(); unlink(tmp);
+        if (unmount_save() == 0) unlink(tmp);
         set_err(err, errsz, "param.sfo illisible");
         goto out;
     }
     if (!sfo.title_id[0] || !sfo.dir_name[0]) {
-        unmount_save(); unlink(tmp);
+        if (unmount_save() == 0) unlink(tmp);
         set_err(err, errsz, "param.sfo sans TITLE_ID ni SAVEDATA_DIRECTORY");
         goto out;
     }
@@ -1042,6 +1043,10 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
     out->owner_result = owner_result;
     out->account_id = local_aid;
     snprintf(out->warning, sizeof(out->warning), "%s", owner_warning);
+    if (!opt && (owner_result != 0 || !local_aid)) {
+        set_err(err, errsz, "ownership reconstruction is incomplete");
+        goto out;
+    }
 
     char icon_src[MAX_PATH_LEN];
     char icon_tmp[MAX_PATH_LEN] = {0};
@@ -1075,10 +1080,11 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
         }
     }
 
-    unmount_save();  /* rechiffre l'image PFS */
+    if (unmount_save() < 0) { set_err(err, errsz, "save unmount failed before installation"); goto out; }
 
     if (!g_enc_ps4 && imp_sfo_len) {
         int wr = ps5param_write_sfo(tmp_path, imp_sfo, imp_sfo_len);
+        if (wr < 0 && !opt) { set_err(err, errsz, "PS5PARAM update failed"); goto out; }
         if (wr < 0) logprintf("AVERTISSEMENT : écriture du bloc refusée (%d) ; le vrai param.sfo reste dans le PFS", wr);
         else { out->blob_written = 1; logprintf("PS5PARAM : param.sfo importé écrit dans l'en-tête (%u o)", imp_sfo_len); }
     }
@@ -1138,6 +1144,7 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
         logprintf("import : savedata.db inaccessible : %s", db ? sqlite3_errmsg(db) : "?");
         if (db) sqlite3_close(db);
         snprintf(out->warning, sizeof(out->warning), "Save imported but DB update failed. %s", owner_warning);
+        rc = -1; set_err(err, errsz, "save database unavailable");
         goto out;
     }
     char *err_msg = NULL;
@@ -1209,6 +1216,7 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
         logprintf("import : erreur de base : %s", err_msg ? err_msg : "?");
         sqlite3_free(err_msg);
         snprintf(out->warning, sizeof(out->warning), "Save imported but DB update failed. %s", owner_warning);
+        rc = -1; set_err(err, errsz, "save database update failed");
     } else {
         out->db_ok = 1;
         logprintf("import : base %s", exists ? "mise à jour" : "complétée");
@@ -1247,10 +1255,10 @@ int gc_mount_save(const char *image_path, gc_mount_info *out, char *err, size_t 
     if (err && errsz) err[0] = 0;
     if (!image_path) { set_err(err, errsz, "paramètres invalides"); return -1; }
     pthread_mutex_lock(&g_mtx);
-    init_once();
     creds_save();
     int rc = -1;
-    if (g_mounted) unmount_save();
+    if (init_once() < 0) { set_err(err, errsz, "previous mount state is unknown; working files retained"); goto out; }
+    if (g_mounted && unmount_save() < 0) { set_err(err, errsz, "previous save could not be unmounted"); goto out; }
     const char *bname = strrchr(image_path, '/');
     bname = bname ? bname + 1 : image_path;
     int is_ps4 = image_is_ps4(image_path);
@@ -1324,6 +1332,8 @@ int gc_mount_save(const char *image_path, gc_mount_info *out, char *err, size_t 
     out->sfo_zeroed = (sfo_ret == -2) && !sfo_from_blob;
     out->from_blob = sfo_from_blob;
     out->account_id = sfo_info.account_id;
+    out->user_id = sfo_info.user_id;
+    out->owner_fields_known = sfo_info.uid_offset != 0 && sfo_info.aid_offset != 0;
     snprintf(out->title_id, sizeof(out->title_id), "%s", sfo_info.title_id);
     snprintf(out->main_title, sizeof(out->main_title), "%s", sfo_info.main_title);
     snprintf(out->mount_point, sizeof(out->mount_point), "%s", g_mount_point);
@@ -1340,8 +1350,9 @@ out:
 int gc_unmount(void) {
     pthread_mutex_lock(&g_mtx);
     creds_save();
-    int ret = unmount_save();
-    remove_import_tmp();
+    int ret = init_once();
+    if (ret == 0) ret = unmount_save();
+    if (ret == 0) remove_import_tmp();
     creds_restore();
     pthread_mutex_unlock(&g_mtx);
     return ret;
@@ -1352,8 +1363,7 @@ int gc_unmount(void) {
 void gc_startup_cleanup(void) {
     pthread_mutex_lock(&g_mtx);
     creds_save();
-    init_once();
-    remove_import_tmp();
+    if (init_once() == 0) remove_import_tmp();
     creds_restore();
     pthread_mutex_unlock(&g_mtx);
 }

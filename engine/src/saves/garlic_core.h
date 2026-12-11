@@ -74,6 +74,8 @@ typedef struct {
     char main_title[128];
     char mount_point[256];
     uint64_t account_id;
+    uint32_t user_id;
+    int owner_fields_known;
     int sfo_ok;                 /* param.sfo lisible */
     int sfo_zeroed;
     int from_blob;              /* lu dans le bloc PS5PARAM */

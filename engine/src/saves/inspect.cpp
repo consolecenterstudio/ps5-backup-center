@@ -570,11 +570,13 @@ std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, 
                                       const std::string& title_id, const std::string& user_id,
                                       const backup::ProgressFn& progress, const std::atomic<bool>& stop, std::string& error,
                                       bool allow_ps4) {
+    (void)user_id;  // A receiving console's local ID cannot select a source profile.
+    error.clear();
     std::vector<std::pair<std::string, std::uint64_t>> found;
     std::map<std::string, std::uint64_t> keys;  // clés PS4 « <dossier>.bin » (chemin complet → taille)
     std::function<void(const std::string&, int)> walk = [&](const std::string& d, int depth) {
         std::vector<fs::Entry> es;
-        if (depth > 6 || !st.list(d, es)) return;
+        if (depth > 6 || !st.list(d, es)) { error = "save source directory unreadable"; return; }
         for (const auto& e : es) {
             if (e.dir) walk(fs::join(d, e.name), depth + 1);
             else if (main_image(e.name)) found.push_back({fs::join(d, e.name), e.size});
@@ -582,7 +584,7 @@ std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, 
         }
     };
     walk(dir, 0);
-    // Dans un .pbck : data/save/ps5/<compte>/<jeu>/images/ (ps4/ seulement à défaut, si permis), le compte demandé d'abord.
+    if (!error.empty()) return {};
     std::vector<std::pair<std::string, std::uint64_t>> files;
     auto keep = [&](const std::string& p, const char* family) {
         const auto at = p.find("/save/");
@@ -593,15 +595,13 @@ std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, 
     for (const auto& f : found) if (keep(f.first, "ps5")) files.push_back(f);
     if (files.empty() && allow_ps4)
         for (const auto& f : found) if (keep(f.first, "ps4")) files.push_back(f);
-    std::stable_sort(files.begin(), files.end(), [&](const auto& a, const auto& b) {
-        const bool ua = !user_id.empty() && a.first.find("/ps5/" + user_id + "/") != std::string::npos;
-        const bool ub = !user_id.empty() && b.first.find("/ps5/" + user_id + "/") != std::string::npos;
-        return ua && !ub;
-    });
+    std::set<std::string> sources;
+    for (const auto& file : files) sources.insert(std::string(fs::dirname(file.first)));
+    if (sources.size() > 1) { error = "choose one source profile and save image directory"; return {}; }
     std::set<std::string> names;
     std::vector<std::pair<std::string, std::uint64_t>> unique;
     for (const auto& f : files) {
-        if (!names.insert(std::string(fs::basename(f.first))).second) continue;
+        if (!names.insert(std::string(fs::basename(f.first))).second) { error = "ambiguous save source images"; return {}; }
         unique.push_back(f);
         // Image PS4 : sa clé scellée voisine (sdimg_<dossier> → <dossier>.bin), indispensable au montage.
         const std::string key = fs::join(std::string(fs::dirname(f.first)), std::string(fs::basename(f.first)).substr(6) + ".bin");

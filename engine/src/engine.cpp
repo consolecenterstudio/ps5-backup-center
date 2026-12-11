@@ -1,6 +1,7 @@
 #include "update/autostart.hpp"
 #include "core/ours.hpp"
 #include "engine.hpp"
+#include "sync_profiles.hpp"
 #include <mutex>
 #include <memory>
 #include <deque>
@@ -7595,7 +7596,7 @@ Json Engine::saves_overview(bool include_ignored) {
     out.set("to_save", to_save_all);
     out.set("accounts", al);
     out.set("entries", el);
-    return out;
+    return sync_profiles::with_local_accounts(std::move(out), accounts::to_json(local_accounts));
 }
 
 bool Engine::authorized(const std::string& t) const {
