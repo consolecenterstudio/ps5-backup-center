@@ -2729,7 +2729,7 @@ void HttpServer::handle(int fd, bool local) {
         else if (type == "import_switch") ok = e.import_switch(body, id, err);
         else if (type == "export_switch") ok = e.export_switch(body, id, err);
         else if (type == "inspect_save") ok = e.inspect_save(body, id, err);
-        else if (type == "restore_save") ok = e.restore_save(body["place"].as_string(), body["bundle"].as_string(), body["user_id"].as_string(), body["title_id"].as_string(), body["allow_resign"].as_bool(), id, err, body["check_only"].as_bool());
+        else if (type == "restore_save") ok = e.restore_save(body["place"].as_string(), body["bundle"].as_string(), body["user_id"].as_string(), body["title_id"].as_string(), body["allow_resign"].as_bool(), id, err, body["check_only"].as_bool(), body["source_user_id"].as_string());
         else if (type == "full_backup") {
             std::vector<std::string> cats;
             for (const auto& c : body["categories"].items()) cats.push_back(c.as_string());

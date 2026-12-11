@@ -839,7 +839,7 @@ public:
     std::set<std::string> full_details_busy_;
     // Sauvegarde PS5 d'un backup remise sur un compte de la console (portage si allow_resign).
     bool restore_save(const std::string& place_id, const std::string& bundle_name, const std::string& user_id, const std::string& title_id,
-                      bool allow_resign, std::string& task_id, std::string& error, bool check_only = false);
+                      bool allow_resign, std::string& task_id, std::string& error, bool check_only = false, const std::string& source_user_id = "");
     bool restore(const std::string& place_id, const std::string& bundle_name, const std::vector<Part>& parts,
                  const std::string& target, std::string& task_id, std::string& error, bool overwrite = false);
     // Comparaison de versions d'une sauvegarde PS5 par leur contenu (tâche « inspect_save », saves/inspect.hpp) :
