@@ -6,6 +6,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/mount.h>
+#if defined(__linux__)
+#include <sys/vfs.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -63,13 +66,21 @@ bool list(const std::string& dir, std::vector<Entry>& out) {
     out.clear();
     DIR* d = ::opendir(dir.c_str());
     if (!d) return fail();
-    while (dirent* e = ::readdir(d)) {
+    for (;;) {
+        errno = 0;
+        dirent* e = ::readdir(d);
+        if (!e) {
+            const int saved = errno;
+            if (::closedir(d) != 0) return fail();
+            if (saved) { errno = saved; return fail(); }
+            break;
+        }
         std::string_view n(e->d_name);
         if (n == "." || n == "..") continue;
         Entry en;
-        if (stat(join(dir, n), en)) out.push_back(std::move(en));
+        if (!stat(join(dir, n), en)) { const int saved = errno; ::closedir(d); errno = saved; return fail(); }
+        out.push_back(std::move(en));
     }
-    ::closedir(d);
     std::sort(out.begin(), out.end(), [](const Entry& a, const Entry& b) { return a.name < b.name; });
     return true;
 }

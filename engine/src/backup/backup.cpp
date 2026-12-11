@@ -17,6 +17,7 @@
 #include "core/fs.hpp"
 #include "core/perms.hpp"
 #include "saves/inspect.hpp"
+#include "saves/operations.hpp"
 #include "core/util.hpp"
 #include "core/ours.hpp"
 #include "images/images.hpp"
@@ -247,6 +248,7 @@ std::string platform_bundle(const Item& item, const std::string& date) {
 }
 
 Result run(Request& req, Journal& journal, const ProgressFn& progress, const std::atomic<bool>& stop) {
+    std::lock_guard<std::recursive_mutex> operation(saves::operation_mutex());
     Result res;
     if (req.bundle_name.empty()) req.bundle_name = make_bundle_name(req);
     const std::string bundle = fs::join(req.folder, req.bundle_name);
@@ -689,6 +691,7 @@ static bool keep_copy(const std::string& src, const std::string& dst) {
 }
 
 Result restore(const RestoreRequest& req, const ProgressFn& progress, const std::atomic<bool>& stop) {
+    std::lock_guard<std::recursive_mutex> operation(saves::operation_mutex());
     Result res;
     res.bundle = req.bundle;
     store::Store& st = req.store ? *req.store : local_store();

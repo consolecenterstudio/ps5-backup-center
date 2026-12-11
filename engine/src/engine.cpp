@@ -1,6 +1,7 @@
 #include "update/autostart.hpp"
 #include "core/ours.hpp"
 #include "engine.hpp"
+#include "sync_profiles.hpp"
 #include <mutex>
 #include <memory>
 #include <deque>
@@ -4552,7 +4553,7 @@ bool Engine::restore(const std::string& place_id, const std::string& bundle_name
 }
 
 bool Engine::restore_save(const std::string& place_id, const std::string& bundle_name, const std::string& user_id, const std::string& title_id,
-                          bool allow_resign, std::string& task_id, std::string& error, bool check_only) {
+                          bool allow_resign, std::string& task_id, std::string& error, bool check_only, const std::string& source_user_id) {
     if (user_id.size() != 8 || user_id.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) { error = "compte invalide"; return false; }
     if (place_id.rfind("remote:", 0) == 0) {  // directement depuis le NAS : les images sont téléchargées par la tâche
         store::Remote rm;
@@ -4565,6 +4566,7 @@ bool Engine::restore_save(const std::string& place_id, const std::string& bundle
         r.set("remote", place_id);
         r.set("bundle", bundle_name.find('/') == std::string::npos ? fs::join(pbc_dir(root), bundle_name) : fs::join(root, bundle_name));
         r.set("user_id", user_id);
+        r.set("source_user_id", source_user_id);
         r.set("title_id", title_id);
         r.set("allow_resign", allow_resign);
         r.set("state_dir", dir_);
@@ -4601,6 +4603,7 @@ bool Engine::restore_save(const std::string& place_id, const std::string& bundle
     r.set("bundle", bundle);
     r.set("place", place_id);
     r.set("user_id", user_id);
+    r.set("source_user_id", source_user_id);
     r.set("title_id", title_id);
     r.set("allow_resign", allow_resign);
     r.set("state_dir", dir_);
@@ -4618,6 +4621,10 @@ bool Engine::inspect_save(const Json& body, std::string& task_id, std::string& e
     Json sources = Json::array();
     for (const auto& s : body["sources"].items()) {
         Json o = Json::object();
+        if (!s["source_user_id"].as_string().empty()) {
+            if (!sync_profiles::valid_user(s["source_user_id"].as_string())) { error = "invalid source profile"; return false; }
+            o.set("source_user_id", s["source_user_id"]);
+        }
         const std::string place_id = s["place"].as_string(), bundle = s["bundle"].as_string();
         if (s["kind"].as_string() == "console") {
             if (user_id.empty()) { error = "compte manquant pour la sauvegarde de la console"; return false; }
@@ -7595,7 +7602,7 @@ Json Engine::saves_overview(bool include_ignored) {
     out.set("to_save", to_save_all);
     out.set("accounts", al);
     out.set("entries", el);
-    return out;
+    return sync_profiles::with_local_accounts(std::move(out), accounts::to_json(local_accounts));
 }
 
 bool Engine::authorized(const std::string& t) const {
