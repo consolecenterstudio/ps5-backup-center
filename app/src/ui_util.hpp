@@ -50,13 +50,22 @@ inline std::string engine_label(const std::string& l) {
 // Types d'image venus du moteur (Item::image_type), traduits à l'affichage par tr() ; les sigles (NSP, ISO…) restent.
 inline constexpr const char* image_type_keys[] = {N_("dossier"), N_("sauvegarde"), N_("sauvegarde complète")};
 inline const char* part_name(const std::string& p) {
-    if (p == "game") return tr("Jeu"); if (p == "update") return tr("Mise à jour"); if (p == "dlc") return tr("DLC"); if (p == "save") return tr("Sauvegarde");
-    if (p == "state") return tr("États"); if (p == "config") return tr("Configuration"); if (p == "app") return tr("Application");
+    if (p == "game") return tr("Jeu");
+    if (p == "update") return tr("Mise à jour");
+    if (p == "dlc") return tr("DLC");
+    if (p == "save") return tr("Sauvegarde");
+    if (p == "state") return tr("États");
+    if (p == "config") return tr("Configuration");
+    if (p == "app") return tr("Application");
     return p.c_str();
 }
 inline const char* state_name(const std::string& s) {
-    if (s == "queued") return tr("En attente"); if (s == "running") return tr("En cours"); if (s == "paused") return tr("En pause");
-    if (s == "done") return tr("Terminée"); if (s == "failed") return tr("Échec"); if (s == "cancelled") return tr("Annulée");
+    if (s == "queued") return tr("En attente");
+    if (s == "running") return tr("En cours");
+    if (s == "paused") return tr("En pause");
+    if (s == "done") return tr("Terminée");
+    if (s == "failed") return tr("Échec");
+    if (s == "cancelled") return tr("Annulée");
     return s.c_str();
 }
 inline bool in_group(const std::string& st, int g) {

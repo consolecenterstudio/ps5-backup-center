@@ -8626,6 +8626,7 @@ void Ui::base_frame(Surface& s, std::uint64_t key, const std::function<void()>& 
 }
 
 void Ui::draw(Surface& s) {
+    if (native_sync_view_ && tab_ != synchro) { native_sync_close(); native_sync_view_ = false; }
     footer_box_ = {};  // une aide « dans la fenêtre » ne vaut que pour la fenêtre qui l'a demandée
     animating_ = false;  // remis à vrai par ce qui bouge encore (défilement, roue de chargement)
     if (tab_ != home && tab_ != library) {  // ces deux-là posent d'abord leur fond (jaquette floutée)

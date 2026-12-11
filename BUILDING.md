@@ -6,4 +6,9 @@ Required tools are LLVM 18, the community PS5 payload SDK, ps5-native-tool, Pyth
 
 The Rust cross-build uses build-std for FreeBSD 11. In a dedicated Rust 1.100.0 toolchain, apply engine/third_party/kraken-mount/ps5/prepare-rust-std.py with RUSTUP_TOOLCHAIN=1.100.0 before building. It modifies that toolchain's rust-src to adapt the directory-entry ABI. Use an isolated toolchain if other projects use Rust 1.100.0.
 
+For an isolated Cargo installation, set `PBC_CARGO` to its absolute `cargo`
+executable and set `CARGO_HOME` and `RUSTUP_HOME` for that installation. Both
+the engine and injected-module builds honor this executable. The default is
+`$HOME/.cargo/bin/cargo`.
+
 Run ./build.sh -j 4. It builds the injected modules, Rust static library, engine and TV app, then assembles out/PPSA99950.zip with the pre-generated assets. Building does not install or launch anything on a console. Official frozen release binaries are available on the GitHub Release.

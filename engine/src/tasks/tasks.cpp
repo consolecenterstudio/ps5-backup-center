@@ -1,5 +1,6 @@
 #include <thread>
 #include "tasks/tasks.hpp"
+#include "tasks/restart_policy.hpp"
 #include "files/files.hpp"
 
 #include <algorithm>
@@ -11,6 +12,8 @@
 #include "images/images.hpp"
 #include "saves/inspect.hpp"
 #include "saves/restore.hpp"
+#include "saves/restore_state.hpp"
+#include "saves/verified_restore.hpp"
 #include "saves/switch_import.hpp"
 #include "core/fs.hpp"
 #include "core/util.hpp"
@@ -140,8 +143,19 @@ bool Queue::load() {
         t.progress.bytes_total = static_cast<std::uint64_t>(p["bytes_total"].as_int());
         t.progress.files_done = static_cast<unsigned>(p["files_done"].as_int());
         t.progress.files_total = static_cast<unsigned>(p["files_total"].as_int());
-        if (t.state == State::running) {  // interrompue par un arrêt : on la reprendra
-            t.state = State::queued;
+        const bool before_write = t.type == Type::restore_save && restore_no_live_write(t.request, t.report, to_string(t.state), t.code);
+        if (before_write) t.report.set("no_live_write", true);
+        const bool interrupted = t.type == Type::restore_save && interrupted_restore(t.request, t.started, to_string(t.state), t.report, t.code);
+        if (interrupted && !t.request["verified_transaction"].as_bool()) {
+            const auto state_dir = t.request["state_dir"].as_string(); std::string error;
+            if (state_dir.empty() || state_dir.front() != '/' || !saves::restore_pause_incoming(state_dir, t.id, "interrupted legacy restore requires reviewed recovery", error)) return false;
+        }
+        if (t.state == State::running || interrupted) {
+            if (t.type == Type::restore_save && restore_requires_reconciliation(t.request) && !before_write) {
+                t.state = State::paused;
+                t.code = "restore_reconciliation_required";
+                t.error = "interrupted save restore: inspect recovery state before another write";
+            } else t.state = State::queued;
             save(t);
             log("task resume-after-restart id=%s", t.id.c_str());
         }
@@ -228,6 +242,7 @@ std::string Queue::add_restore(const backup::RestoreRequest& req, const std::str
         for (const auto& x : req.force_newer) fn.push(x);
         r.set("force_newer", fn);
     }
+    if (req.legacy_manual_reviewed) r.set("legacy_manual_reviewed", true);
     t.request = r;
     {
         std::lock_guard<std::mutex> l(mu_);
@@ -251,10 +266,22 @@ bool Queue::pause(const std::string& id) {
     return true;
 }
 
-bool Queue::first_in_line(const std::string& id) {
+bool Queue::first_in_line(const std::string& id, bool locally_reviewed) {
     std::lock_guard<std::mutex> l(mu_);
     Task* t = find(id);
     if (!t || t->state != State::queued) return false;
+    // Priority is not a review action. A remote caller also cannot inherit an
+    // earlier local review merely by reordering the queued task.
+    if (!locally_reviewed) t->request.set("legacy_manual_reviewed", false);
+    std::string reason;
+    if (admit && !admit(*t, reason)) {
+        t->state = State::paused;
+        t->code = "native_sync_review_required";
+        t->error = reason.empty() ? "save restore requires review before native sync can continue" : reason;
+        save(*t);
+        ++revision_;
+        return false;
+    }
     std::int64_t top = 0;
     for (const auto& x : tasks_) top = std::max(top, x.first);
     t->first = top + 1;
@@ -264,10 +291,25 @@ bool Queue::first_in_line(const std::string& id) {
     return true;
 }
 
-bool Queue::resume(const std::string& id) {
+bool Queue::resume(const std::string& id, bool locally_reviewed) {
     std::lock_guard<std::mutex> l(mu_);
     Task* t = find(id);
     if (!t || (t->state != State::paused && t->state != State::failed)) return false;
+    if (t->type == Type::restore_save && (interrupted_restore(t->request, t->started, to_string(t->state), t->report, t->code) ||
+        (t->code == "restore_reconciliation_required" && !restore_no_live_write(t->request, t->report, to_string(t->state), t->code)) ||
+        t->report["requires_recovery"].as_bool())) return false;
+    // A local review authorizes this one requeue path only. A network caller
+    // must never inherit a marker written by an earlier local action.
+    t->request.set("legacy_manual_reviewed", locally_reviewed);
+    std::string reason;
+    if (admit && !admit(*t, reason)) {
+        t->state = State::paused;
+        t->code = "native_sync_review_required";
+        t->error = reason.empty() ? "save restore requires review before native sync can continue" : reason;
+        save(*t);
+        ++revision_;
+        return false;
+    }
     t->state = State::queued;
     t->error.clear();
     save(*t);
@@ -369,6 +411,24 @@ bool Queue::get(const std::string& id, Task& out) const {
     return false;
 }
 
+std::size_t Queue::pause_unadmitted() {
+    std::lock_guard<std::mutex> l(mu_);
+    if (!admit) return 0;
+    std::size_t paused = 0;
+    for (auto& task : tasks_) {
+        if (task.state != State::queued) continue;
+        std::string reason;
+        if (admit(task, reason)) continue;
+        task.state = State::paused;
+        task.code = "native_sync_review_required";
+        task.error = reason.empty() ? "save restore requires review before native sync can continue" : reason;
+        save(task);
+        ++paused;
+    }
+    if (paused) ++revision_;
+    return paused;
+}
+
 void Queue::start() {
     quit_ = false;
     thread_ = std::thread([this] { worker(); });
@@ -396,10 +456,30 @@ void Queue::worker() {
             if (quit_) return;
             Task* t = nullptr;  // la première en attente, sauf si une autre a été passée en premier (la plus récente gagne)
             for (auto& x : tasks_) if (x.state == State::queued && (!t || x.first > t->first)) t = &x;
+            std::string reason;
+            if (admit && !admit(*t, reason)) {
+                t->state = State::paused;
+                t->code = "native_sync_review_required";
+                t->error = reason.empty() ? "save restore requires review before native sync can continue" : reason;
+                save(*t);
+                ++revision_;
+                continue;
+            }
             t->state = State::running;
             if (!t->started) t->started = now_unix();
             t->error.clear();
-            save(*t);
+            if (t->type == Type::restore_save) {
+                // A previous harmless refusal cannot prove that this new attempt made no writes.
+                t->report.set("no_live_write", false);
+                t->code.clear();
+            }
+            if (!save(*t)) {
+                t->state = State::paused;
+                t->code = "task_journal_failed";
+                t->error = "cannot persist task before execution";
+                ++revision_;
+                continue;
+            }
             ++revision_;
             running_id_ = t->id;
             interrupt_ = false;
@@ -654,6 +734,11 @@ void Queue::run_one(Task& t) {
         else if (interrupt_) t.state = State::running;
         else { t.state = State::failed; t.error = r.error; }
     } else if (t.type == Type::restore_save) {
+        t.report = Json::object(); t.report.set("no_live_write", true);
+        if (!t.request["check_only"].as_bool() && !t.request["recover_transaction"].as_bool() &&
+            !saves::restore_incoming_allowed(t.request["state_dir"].as_string(), t.error)) {
+            t.state = State::failed; t.code = "restore_reconciliation_required"; return;
+        }
         saves::RestoreSaveRequest req;
         req.bundle = t.request["bundle"].as_string();
         req.images_dir = t.request["images_dir"].as_string();  // dossier d'images seules (ancienne sauvegarde)
@@ -670,21 +755,31 @@ void Queue::run_one(Task& t) {
             fs::mkdirs(fs::host(staging));
             // Images trouvées jusqu'à 6 niveaux (.pbck ou dossier daté), jamais sdimg_sce_bu_* (saves/inspect.hpp).
             std::string e2;
-            const auto files = saves::fetch_images(*st, req.bundle, staging, t.request["title_id"].as_string(), t.request["user_id"].as_string(), progress, interrupt_, e2, true);  // PS4 à défaut (clé .bin avec)
+            const auto files = saves::fetch_images(*st, req.bundle, staging, t.request["title_id"].as_string(), "", progress, interrupt_, e2, true, t.request["source_user_id"].as_string());
             if (interrupt_) { fs::remove_tree(fs::host(staging)); return; }
             if (files.empty()) { fs::remove_tree(fs::host(staging)); t.state = State::failed; t.error = msgf("NAS : %s", msg_text(e2)); return; }
             req.images_dir = staging;
             req.bundle.clear();
         }
         req.user_id = t.request["user_id"].as_string();
+        req.source_user_id = t.request["source_user_id"].as_string();
         req.title_id = t.request["title_id"].as_string();
         req.allow_resign = t.request["allow_resign"].as_bool();
         req.check_only = t.request["check_only"].as_bool();
         req.state_dir = t.request["state_dir"].as_string();
-        auto r = saves::restore_save(req, progress, interrupt_);
+        req.transaction_id = t.id;
+        if (t.request["recover_transaction"].as_bool()) req.transaction_id = t.request["transaction_id"].as_string();
+        req.verified_transaction = t.request["verified_transaction"].as_bool();
+        req.allow_confirmed_zero = req.verified_transaction && t.request["allow_confirmed_zero"].as_bool();
+        if (req.verified_transaction) {
+            const std::string window = t.request["sync_window"].as_string();
+            req.window_valid = [this, window] { return incoming_window_valid && incoming_window_valid(window); };
+        }
+        auto r = t.request["recover_transaction"].as_bool() ? saves::recover_verified_restore(req) : saves::restore_save(req, progress, interrupt_);
         if (!staging.empty()) fs::remove_tree(fs::host(staging));
         t.report = r.report;
         t.code = r.code;
+        if (r.report["requires_recovery"].as_bool()) t.code = "restore_reconciliation_required";
         if (r.ok) t.state = State::done;
         else if (interrupt_) t.state = State::running;
         else { t.state = State::failed; t.error = r.error; }

@@ -892,7 +892,7 @@ function synchroDraw() {
   if (SY.pp) { partiesDraw(); return; }
   if (SY.pick) { synchroPickDraw(); return; }
   const devs = synchroDevices();
-  const head = `<h1>${T("Synchro")}</h1><p class="hint tab-help">${esc(T("Vos appareils au même niveau, sans jamais rien recopier deux fois."))}</p>` +
+  const head = `<h1>${T("Synchro")}</h1><p class="hint tab-help">${esc(T("Vos appareils au même niveau, sans jamais rien recopier deux fois."))}</p>` + nativeSyncCard() +
     (syncAcked().size ? `<p class="hint sy-acked">${esc(T("Carte de l'Accueil masquée : elle reviendra s'il y a du nouveau"))} <button class="link" id="sy-unack">${esc(T("Réafficher la carte Synchro sur l'Accueil"))}</button></p>` : "");
   if (!devs.length) { $("#view").innerHTML = head + `<p class="hint">${esc(T("Aucun appareil avec qui se synchroniser : jumelez une autre PS5 (Appareils) ou ajoutez une Switch."))}</p>`; return; }
   if (!devs.some((d) => d.id === SY.dev)) SY.dev = devs[0].id;

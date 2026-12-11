@@ -110,6 +110,8 @@ struct RestoreRequest {
     bool same_console = false;
     std::string safety_dir;
     std::vector<std::string> force_newer;  // « Remplacer quand même » : ces catégories remettent aussi les plus récents ici
+    // Set only for a reviewed local legacy restore after native sync takes over.
+    bool legacy_manual_reviewed = false;
 };
 Result restore(const RestoreRequest& req, const ProgressFn& progress, const std::atomic<bool>& stop);
 

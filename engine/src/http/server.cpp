@@ -1984,7 +1984,10 @@ void HttpServer::handle(int fd, bool local) {
     if (r.method == "POST" && r.path == "/api/v2/backups/install") {  // installer un jeu depuis une copie (ici ou demandé par une autre PS5)
         Json tasks;
         std::string err;
-        if (!e.install_backup(body["place"].as_string(), body["bundle"].as_string(), body["target"].as_string(), body["format"].as_string(), body["user_id"].as_string(), tasks, err, body["drop_copy"].as_bool(), body["replace"].as_bool())) { error(fd, 409, err); return; }
+        // Remote callers can be paired engines from older releases whose tokens
+        // predate any caller classification. Local manual installs stay available.
+        const bool allow_save_restore = e.legacy_inbound_save_restore_allowed(local);
+        if (!e.install_backup(body["place"].as_string(), body["bundle"].as_string(), body["target"].as_string(), body["format"].as_string(), body["user_id"].as_string(), tasks, err, body["drop_copy"].as_bool(), body["replace"].as_bool(), allow_save_restore, local)) { error(fd, 409, err); return; }
         Json j = Json::object();
         j.set("tasks", tasks);
         json(fd, 200, j);
@@ -2158,6 +2161,7 @@ void HttpServer::handle(int fd, bool local) {
     }
     if (r.method == "POST" && r.path == "/api/v2/link/send-current-save") {  // la sauvegarde actuelle d'un jeu → autre PS5, sur un compte
         std::string id, err;
+        if (!e.legacy_save_sync_allowed()) { error(fd, 409, "native save sync owns save transfers; use Sync before playing"); return; }
         if (!e.send_item(body["place"].as_string(), body["item"].as_string(), true, "", body["account"].as_string(), body["user_id"].as_string(), id, err)) { error(fd, 409, err); return; }
         Json j = Json::object();
         j.set("send", id);
@@ -2174,6 +2178,7 @@ void HttpServer::handle(int fd, bool local) {
     }
     if (r.method == "POST" && r.path == "/api/v2/link/inbox/restore") {  // appelé par la console qui envoie
         std::string id, err;
+        if (!e.legacy_save_sync_allowed()) { error(fd, 409, "native save sync owns save transfers; use Sync before playing"); return; }
         if (!e.restore_inbox(body["transfer"].as_string(), body["title_id"].as_string(), body["user_id"].as_string(), id, err)) { error(fd, 409, err); return; }
         Json j = Json::object();
         j.set("task", id);
@@ -2211,9 +2216,12 @@ void HttpServer::handle(int fd, bool local) {
     }
     if (r.method == "GET" && r.path == "/api/v2/accounts/registry") { json(fd, 200, accounts::registry_slots()); return; }  // lecture seule
     if (r.path == "/api/v2/players/takeover" && (r.method == "GET" || r.method == "POST")) {  // aperçu (GET) ou reprise (POST)
+        if (r.method == "POST" && !e.legacy_inbound_save_restore_allowed(local)) {
+            error(fd, 409, "native save sync owns save transfers; use Sync before playing"); return;
+        }
         std::string err;
         const Json j = r.method == "GET" ? e.takeover(r.param("from"), r.param("user_id"), Json::array(), err)
-                                         : e.takeover(body["from"].as_string(), body["user_id"].as_string(), body["title_ids"], err);
+                                         : e.takeover(body["from"].as_string(), body["user_id"].as_string(), body["title_ids"], err, local);
         if (!err.empty()) { error(fd, 409, err); return; }
         json(fd, 200, j);
         return;
@@ -2233,6 +2241,14 @@ void HttpServer::handle(int fd, bool local) {
         if (!err.empty()) { error(fd, 409, err); return; }
         json(fd, 202, j);
         return;
+    }
+    if (r.path.rfind("/api/v2/sync/native/", 0) == 0) {
+        std::string err;
+        Json native_body = body;
+        if (r.method == "GET" && r.param("refresh") == "1") { native_body = Json::object(); native_body.set("refresh", true); }
+        const Json result = e.native_sync_api(r.method, r.path.substr(std::string("/api/v2/sync/native/").size()), native_body, err);
+        if (!err.empty()) { error(fd, 409, err); return; }
+        json(fd, r.method == "POST" ? 202 : 200, result); return;
     }
     if (r.method != "GET" && r.path.rfind("/api/v2/sync/", 0) == 0) e.plans_invalidate();  // un choix ou une mise à niveau : plans à refaire
     if (r.method == "GET" && r.path == "/api/v2/sync/copies/plan") { json(fd, 200, e.plan_cached("copies", r.param("peer"), r.param("full") == "1", r.param("fresh") == "1")); return; }
@@ -2729,7 +2745,12 @@ void HttpServer::handle(int fd, bool local) {
         else if (type == "import_switch") ok = e.import_switch(body, id, err);
         else if (type == "export_switch") ok = e.export_switch(body, id, err);
         else if (type == "inspect_save") ok = e.inspect_save(body, id, err);
-        else if (type == "restore_save") ok = e.restore_save(body["place"].as_string(), body["bundle"].as_string(), body["user_id"].as_string(), body["title_id"].as_string(), body["allow_resign"].as_bool(), id, err, body["check_only"].as_bool());
+        else if (type == "restore_save") {
+            // Do not rely on a token flag: preexisting paired consoles have
+            // ordinary device tokens in one direction of the pairing.
+            if (!e.legacy_inbound_save_restore_allowed(local)) err = "native save sync owns save transfers; use Sync before playing";
+            else ok = e.restore_save(body["place"].as_string(), body["bundle"].as_string(), body["user_id"].as_string(), body["title_id"].as_string(), body["allow_resign"].as_bool(), id, err, body["check_only"].as_bool(), body["source_user_id"].as_string(), local);
+        }
         else if (type == "full_backup") {
             std::vector<std::string> cats;
             for (const auto& c : body["categories"].items()) cats.push_back(c.as_string());
@@ -2742,9 +2763,16 @@ void HttpServer::handle(int fd, bool local) {
         else if (type == "full_restore") {
             std::vector<std::string> cats;
             for (const auto& c : body["categories"].items()) cats.push_back(c.as_string());
-            ok = e.full_restore(body["place"].as_string(), body["bundle"].as_string(), cats, id, err, body["profiles"], body["force_newer"]);
+            const bool restores_saves = std::find(cats.begin(), cats.end(), "saves") != cats.end();
+            if (restores_saves && !e.legacy_inbound_save_restore_allowed(local)) err = "native save sync owns save transfers; use Sync before playing";
+            else ok = e.full_restore(body["place"].as_string(), body["bundle"].as_string(), cats, id, err, body["profiles"], body["force_newer"], local);
         }
-        else if (type == "restore") ok = e.restore(body["place"].as_string(), body["bundle"].as_string(), parts_of(body["parts"]), body["target"].as_string(), id, err, body["overwrite"].as_bool());
+        else if (type == "restore") {
+            const auto parts = parts_of(body["parts"]);
+            const bool restores_saves = parts.empty() || std::find(parts.begin(), parts.end(), Part::save) != parts.end();
+            if (restores_saves && !e.legacy_inbound_save_restore_allowed(local)) err = "native save sync owns save transfers; use Sync before playing";
+            else ok = e.restore(body["place"].as_string(), body["bundle"].as_string(), parts, body["target"].as_string(), id, err, body["overwrite"].as_bool(), local);
+        }
         else if (images::Op op; images::parse_task_type(type, op)) ok = e.image_task(body, id, err);
         else err = "type inconnu";
         if (!ok) { error(fd, 409, err); return; }
@@ -2796,9 +2824,9 @@ void HttpServer::handle(int fd, bool local) {
             json(fd, 200, Json::object());
             return;
         }
-        bool ok = action == "pause" ? e.queue().pause(id) : action == "resume" ? e.queue().resume(id)
+        bool ok = action == "pause" ? e.queue().pause(id) : action == "resume" ? e.queue().resume(id, local)
                 : action == "cancel" ? e.queue().cancel(id) : action == "remove" ? e.queue().remove(id)
-                : action == "first" ? e.queue().first_in_line(id) : false;  // « Passer en premier » (gestionnaire des transferts)
+                : action == "first" ? e.queue().first_in_line(id, local) : false;  // « Passer en premier » (gestionnaire des transferts)
         if (!ok) { error(fd, 409, "action impossible dans l'état actuel"); return; }
         json(fd, 200, Json::object());
         return;

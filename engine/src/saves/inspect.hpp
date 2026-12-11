@@ -27,6 +27,7 @@ namespace pbc::saves {
 // Champs utiles d'un param.sfo (PSF) de sauvegarde.
 struct ParamInfo {
     std::string title_id, dir_name, main_title, subtitle, detail;
+    std::string format, app_version;
     std::uint64_t account_id = 0;
     std::int64_t save_time = 0;   // PARAMS + 0x68 (secondes Unix, écrit par la console à chaque enregistrement)
     std::int64_t user_param = -1; // SAVEDATA_LIST_PARAM (entier libre du jeu, -1 si absent)
@@ -73,12 +74,12 @@ Json inspect_images(const std::vector<std::string>& image_paths, std::string& er
 
 // Copie les images principales sdimg_* trouvées sous `dir` (jusqu'à 6 niveaux : .pbck, dossier daté…) dans
 // `staging` (chemin console), avec la clé PS4 voisine « <dossier>.bin » si elle existe. `title_id` / `user_id`
-// (facultatifs) : dans un .pbck, seulement data/save/ps5/<compte>/<jeu>/ (le compte demandé d'abord, si
-// plusieurs) ; `allow_ps4` : à défaut, data/save/ps4/<compte>/<jeu>/. Renvoie les chemins des images copiées.
+// Legacy searches must resolve to one image directory; user_id is only a receiving hint.
+// Manifest-backed archives require one explicit or unambiguous source profile and format.
 std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, const std::string& staging,
                                       const std::string& title_id, const std::string& user_id,
                                       const backup::ProgressFn& progress, const std::atomic<bool>& stop, std::string& error,
-                                      bool allow_ps4 = false);
+                                      bool allow_ps4 = false, const std::string& source_user_id = "");
 
 struct InspectResult {
     bool ok = false;

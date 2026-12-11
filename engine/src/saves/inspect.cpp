@@ -1,4 +1,5 @@
 #include "saves/inspect.hpp"
+#include "saves/source_selection.hpp"
 #include "saves/progress.hpp"
 #include "saves/catalog.hpp"
 #include "images/images.hpp"
@@ -17,6 +18,7 @@
 #include "core/fs.hpp"
 #include "core/util.hpp"
 #include "saves/garlic_core.h"
+#include "saves/operations.hpp"
 
 namespace pbc::saves {
 
@@ -198,7 +200,8 @@ std::string console_signature(const std::string& user_id, const std::string& tit
 }
 std::string cache_key(const Json& src, const std::string& title_id, const std::string& user_id) {
     if (src["kind"].as_string() == "console") return "console|" + user_id + "|" + title_id;
-    return src["place"].as_string() + "|" + src["bundle"].as_string() + "|" + title_id;
+    return src["place"].as_string() + "|" + src["bundle"].as_string() + "|" + title_id +
+           (src["source_user_id"].as_string().empty() ? "" : "|source:" + src["source_user_id"].as_string());
 }
 
 }  // namespace
@@ -298,6 +301,8 @@ bool parse_param(const std::string& d, ParamInfo& out) {
         else if (key == "MAINTITLE" || (key == "TITLE" && out.main_title.empty())) out.main_title = str;
         else if (key == "SUBTITLE") out.subtitle = str;
         else if (key == "DETAIL") out.detail = str;
+        else if (key == "FORMAT") out.format = str;
+        else if (key == "APP_VER") out.app_version = str;
         else if (key == "ACCOUNT_ID" && len >= 8) out.account_id = static_cast<std::uint64_t>(u32(v)) | static_cast<std::uint64_t>(u32(v + 4)) << 32;
         // PARAMS (1024 o) : 0x04 utilisateur, 0x08 HMAC, 0x2C jeu… 0x68 horodatage de l'enregistrement (Garlic,
         // build_sfo : « 0x68 timestamp », écrit avec l'heure courante comme le fait la console).
@@ -444,6 +449,7 @@ bool reader_outdated(const Json& j) {
 }
 
 Json inspect_images(const std::vector<std::string>& image_paths, std::string& error, const std::atomic<bool>* stop, const backup::ProgressFn& progress) {
+    std::lock_guard<std::recursive_mutex> operation(operation_mutex());
     gc_set_log(garlic_log);
     Json out = Json::array();
     std::vector<std::string> paths;
@@ -501,16 +507,22 @@ Json inspect_images(const std::vector<std::string>& image_paths, std::string& er
                 fs::write_atomic(fs::host(dst), data);
                 log("inspect extract %s/%s bytes=%zu", name.c_str(), base.c_str(), data.size());
             }
-        gc_unmount();
+        if (gc_unmount() != 0) { error = name + " : save unmount failed"; return Json::array(); }
         if (!read_ok) { error = name + " : lecture des fichiers impossible"; return Json::array(); }
         Json img = Json::object();
         img.set("name", name);
+        img.set("owner_fields_known", mi.owner_fields_known != 0);
+        img.set("owner_parameters_valid", mi.owner_parameters_valid != 0);
+        img.set("platform", mi.ps4 ? "PS4" : "PS5");
+        img.set("owner_user_id", static_cast<std::uint64_t>(mi.user_id));
+        char owner_id[17]; std::snprintf(owner_id, sizeof owner_id, "%016" PRIx64, mi.account_id); img.set("owner_account_id", owner_id);
         img.set("reader_v", static_cast<std::int64_t>(kReaderVersion));
         if (survey_names.size()) img.set("survey", survey_names);
         img.set("title_id", p.title_id.empty() ? std::string(mi.title_id) : p.title_id);
         img.set("main_title", p.main_title.empty() ? std::string(mi.main_title) : p.main_title);
         img.set("subtitle", p.subtitle);
         img.set("detail", p.detail);
+        img.set("save_format", p.format); img.set("app_version", p.app_version);
         // Même lecture que la base de la console : titre, sous-titre et détail ; pourcentage, niveau, temps de jeu.
         const std::string mt = img["main_title"].as_string();
         const std::string text = pbc::progress::text_of(mt, p.subtitle, p.detail);
@@ -569,12 +581,52 @@ Json inspect_images(const std::vector<std::string>& image_paths, std::string& er
 std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, const std::string& staging,
                                       const std::string& title_id, const std::string& user_id,
                                       const backup::ProgressFn& progress, const std::atomic<bool>& stop, std::string& error,
-                                      bool allow_ps4) {
+                                      bool allow_ps4, const std::string& source_user_id) {
+    (void)user_id;  // The receiving user is never authority for choosing a source profile.
+    std::string manifest_text;
+    Json source_manifest;
+    const bool has_manifest = st.read_small(fs::join(dir, "manifest.json"), manifest_text);
+    if (has_manifest || !source_user_id.empty() || std::string(fs::basename(dir)).ends_with(".pbck")) {
+        SaveSource source;
+        fs::Entry complete;
+        if (!st.stat(fs::join(dir, "complete"), complete) || complete.dir) { error = "source archive incomplete"; return {}; }
+        if (!has_manifest || !Json::parse(manifest_text, source_manifest) ||
+            !select_save_source(source_manifest, source_user_id, title_id, source, error)) {
+            if (error.empty()) error = "source manifest unavailable";
+            return {};
+        }
+        auto paths = fetch_images(st, fs::join(dir, source.images), staging, title_id, "", progress, stop, error, true);
+        if (paths.empty()) return {};
+        std::map<std::string, std::string> expected;
+        for (const auto& f : source_manifest["files"].items()) {
+            const std::string rel = f["path"].as_string();
+            const std::string logical = source.images.substr(5) + "/";
+            if (rel.rfind(logical, 0) == 0 || rel.rfind(source.images + "/", 0) == 0) {
+                const std::string name(fs::basename(rel));
+                if (!expected.emplace(name, f["sha256"].as_string()).second) { error = "duplicate source manifest file"; return {}; }
+            }
+        }
+        std::size_t expected_images = 0;
+        for (const auto& [name, hash] : expected) { (void)hash; if (main_image(name)) ++expected_images; }
+        if (expected_images != paths.size()) { error = "source archive image set incomplete"; return {}; }
+        for (const auto& path : paths) {
+            const std::string name(fs::basename(path));
+            std::string actual;
+            if (!expected.count(name) || expected[name].size() != 64 || !hash_file(fs::host(path), actual) || actual != expected[name]) {
+                error = "source image hash verification failed"; return {};
+            }
+            const std::string key = name.substr(6) + ".bin", key_path = fs::join(staging, key);
+            if (source.platform == "ps4" && (!expected.count(key) || !hash_file(fs::host(key_path), actual) || actual != expected[key])) {
+                error = "source PS4 key verification failed"; return {};
+            }
+        }
+        return paths;
+    }
     std::vector<std::pair<std::string, std::uint64_t>> found;
     std::map<std::string, std::uint64_t> keys;  // clés PS4 « <dossier>.bin » (chemin complet → taille)
     std::function<void(const std::string&, int)> walk = [&](const std::string& d, int depth) {
         std::vector<fs::Entry> es;
-        if (depth > 6 || !st.list(d, es)) return;
+        if (depth > 6 || !st.list(d, es)) { error = "save source directory unreadable"; return; }
         for (const auto& e : es) {
             if (e.dir) walk(fs::join(d, e.name), depth + 1);
             else if (main_image(e.name)) found.push_back({fs::join(d, e.name), e.size});
@@ -582,7 +634,8 @@ std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, 
         }
     };
     walk(dir, 0);
-    // Dans un .pbck : data/save/ps5/<compte>/<jeu>/images/ (ps4/ seulement à défaut, si permis), le compte demandé d'abord.
+    if (!error.empty()) return {};
+    // Prefer PS5, or PS4 when permitted, but require one unambiguous source directory.
     std::vector<std::pair<std::string, std::uint64_t>> files;
     auto keep = [&](const std::string& p, const char* family) {
         const auto at = p.find("/save/");
@@ -593,15 +646,15 @@ std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, 
     for (const auto& f : found) if (keep(f.first, "ps5")) files.push_back(f);
     if (files.empty() && allow_ps4)
         for (const auto& f : found) if (keep(f.first, "ps4")) files.push_back(f);
-    std::stable_sort(files.begin(), files.end(), [&](const auto& a, const auto& b) {
-        const bool ua = !user_id.empty() && a.first.find("/ps5/" + user_id + "/") != std::string::npos;
-        const bool ub = !user_id.empty() && b.first.find("/ps5/" + user_id + "/") != std::string::npos;
-        return ua && !ub;
-    });
+    // A manifestless tree has no trustworthy profile inventory. Never combine
+    // different image directories, even if their slot basenames are distinct.
+    std::set<std::string> sources;
+    for (const auto& file : files) sources.insert(std::string(fs::dirname(file.first)));
+    if (sources.size() > 1) { error = "choose one source profile and save image directory"; return {}; }
     std::set<std::string> names;
     std::vector<std::pair<std::string, std::uint64_t>> unique;
     for (const auto& f : files) {
-        if (!names.insert(std::string(fs::basename(f.first))).second) continue;
+        if (!names.insert(std::string(fs::basename(f.first))).second) { error = "ambiguous save source images"; return {}; }
         unique.push_back(f);
         // Image PS4 : sa clé scellée voisine (sdimg_<dossier> → <dossier>.bin), indispensable au montage.
         const std::string key = fs::join(std::string(fs::dirname(f.first)), std::string(fs::basename(f.first)).substr(6) + ".bin");
@@ -624,10 +677,15 @@ std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, 
         FILE* o = std::fopen(fs::host(to).c_str(), "wb");
         bool ok = in && o;
         char buf[65536];
-        for (long n; ok && (n = in->read(buf, sizeof buf)) > 0;) {
+        std::uint64_t copied = 0;
+        long n = 0;
+        for (; ok && (n = in->read(buf, sizeof buf)) > 0;) {
+            if (static_cast<std::uint64_t>(n) > size - copied) { ok = false; break; }
             ok = std::fwrite(buf, 1, static_cast<std::size_t>(n), o) == static_cast<std::size_t>(n);
+            copied += static_cast<std::uint64_t>(n);
             pg.bytes_done += static_cast<std::uint64_t>(n);
         }
+        if (n < 0 || copied != size) ok = false;
         if (o && std::fclose(o) != 0) ok = false;
         if (!ok) { error = (e2.empty() ? msgf("copie impossible : %s", name) : msgf("copie impossible : %s (%s)", name, msg_text(e2))); return {}; }
         if (main_image(name)) out.push_back(to);
@@ -639,6 +697,7 @@ std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, 
 
 InspectResult inspect_save(const std::string& task_id, const Json& request, const OpenRemote& open_remote,
                            const backup::ProgressFn& progress, const std::atomic<bool>& stop) {
+    std::lock_guard<std::recursive_mutex> operation(operation_mutex());
     InspectResult res;
     auto fail = [&](const std::string& code, const std::string& msg) { res.code = code; res.error = msg; log("inspect-save failed code=%s %s", code.c_str(), msg.c_str()); return res; };
     const std::string title_id = request["title_id"].as_string(), user_id = request["user_id"].as_string(), state_dir = request["state_dir"].as_string();
@@ -693,7 +752,7 @@ InspectResult inspect_save(const std::string& task_id, const Json& request, cons
         if (!extracting && (kind == "local" || kind == "remote")) {
             std::string e2;
             auto st = kind == "local" ? store::local() : (open_remote ? open_remote(src["remote"].as_string(), e2) : nullptr);
-            if (st) early_raw = manifest_signature(*st, src["path"].as_string(), title_id, user_id);
+            if (st && src["source_user_id"].as_string().empty()) early_raw = manifest_signature(*st, src["path"].as_string(), title_id, user_id);
             const Json* known = nullptr;
             if (!early_raw.empty()) {
                 if (updates_raw.has(early_raw)) known = &updates_raw[early_raw];
@@ -719,7 +778,7 @@ InspectResult inspect_save(const std::string& task_id, const Json& request, cons
                 ++analysed;
                 Json s = Json::object();
                 s.set("kind", kind);
-                for (const char* k : {"place", "bundle", "remote"}) if (!src[k].as_string().empty()) s.set(k, src[k]);
+                for (const char* k : {"place", "bundle", "remote", "source_user_id"}) if (!src[k].as_string().empty()) s.set(k, src[k]);
                 if (!src["label"].as_string().empty()) s.set("label", src["label"]);
                 v.set("source", s);
                 updates.set(key, v);
@@ -736,11 +795,11 @@ InspectResult inspect_save(const std::string& task_id, const Json& request, cons
             }
         } else if (kind == "local") {
             auto st = store::local();
-            paths = fetch_images(*st, src["path"].as_string(), staging, title_id, user_id, step, stop, err, true);
+            paths = fetch_images(*st, src["path"].as_string(), staging, title_id, user_id, step, stop, err, true, src["source_user_id"].as_string());
         } else if (kind == "remote") {
             auto st = open_remote ? open_remote(src["remote"].as_string(), err) : nullptr;
             if (!st) err = err.empty() ? "appareil injoignable" : msgf("appareil injoignable : %s", msg_text(err));
-            else paths = fetch_images(*st, src["path"].as_string(), staging, title_id, user_id, step, stop, err, true);
+            else paths = fetch_images(*st, src["path"].as_string(), staging, title_id, user_id, step, stop, err, true, src["source_user_id"].as_string());
         } else err = "source inconnue";
         Json images = Json::array();
         // Copie identique octet pour octet à une copie déjà lue (dans cette tâche ou une précédente) : on reprend
@@ -781,7 +840,7 @@ InspectResult inspect_save(const std::string& task_id, const Json& request, cons
         }
         Json s = Json::object();
         s.set("kind", kind);
-        for (const char* k : {"place", "bundle", "remote"}) if (!src[k].as_string().empty()) s.set(k, src[k]);
+        for (const char* k : {"place", "bundle", "remote", "source_user_id"}) if (!src[k].as_string().empty()) s.set(k, src[k]);
         if (!src["label"].as_string().empty()) s.set("label", src["label"]);
         v.set("source", s);
         if (!v.has("error")) updates.set(key, v);

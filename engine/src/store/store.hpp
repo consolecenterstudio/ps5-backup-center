@@ -2,6 +2,7 @@
 // commencer ; SMB, WebDAV, cloud ensuite). Le moteur de sauvegarde ne connaît que cette interface.
 // Les chemins sont ceux de l'appareil : chemin console pour le disque local, chemin distant sinon.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -46,6 +47,8 @@ public:
     }
     // 64 Mio : le manifeste d'une sauvegarde complète (≈ 30 000 fichiers) dépasse 16 Mio.
     virtual bool read_small(const std::string& path, std::string& out, std::uint64_t limit = 64u << 20) = 0;
+    // A bounded snapshot of one regular file; implementations must reject links and special files on the opened handle.
+    virtual bool read_regular_small(const std::string&, std::string& out, std::uint64_t, const std::atomic<bool>&) { out.clear(); return false; }
     virtual bool write_small(const std::string& path, std::string_view data) = 0;  // atomique
     virtual bool stat(const std::string& path, fs::Entry& out) = 0;
     virtual bool list(const std::string& dir, std::vector<fs::Entry>& out) = 0;
@@ -55,6 +58,10 @@ public:
     virtual bool remove(const std::string& path) = 0;
     // Renommer / déplacer sur le même appareil (sans copie). Faux si l'appareil ne sait pas le faire.
     virtual bool rename(const std::string&, const std::string&) { return false; }
+    // Native sync requires all three primitives. Other protocols remain unsupported.
+    virtual bool native_coordination() const { return false; }
+    virtual bool create_exclusive(const std::string&, std::string_view, std::string& err) { err = "exclusive creation unavailable"; return false; }
+    virtual bool publish_immutable(const std::string&, std::string_view, const std::string&, std::string& err) { err = "immutable publication unavailable"; return false; }
     // Reprendre un fichier commencé et gardé (Writer::keep) : écrit à la suite, `have` = octets déjà là. nullptr : rien à reprendre.
     virtual std::unique_ptr<Writer> resume(const std::string&, std::uint64_t& have, std::string&) { have = 0; return nullptr; }
     // Lire le début déjà gardé d'un fichier commencé (pour l'empreinte de la copie reprise).

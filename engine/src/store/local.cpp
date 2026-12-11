@@ -1,6 +1,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "store/store.hpp"
@@ -83,6 +84,35 @@ public:
         return std::make_unique<LocalReader>(fd);
     }
     bool read_small(const std::string& p, std::string& out, std::uint64_t limit) override { return fs::read(fs::host(p), out, limit); }
+    bool read_regular_small(const std::string& p, std::string& out, std::uint64_t limit, const std::atomic<bool>& stop) override {
+        out.clear();
+        if (stop) return false;
+        const int fd = ::open(fs::host(p).c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+        if (fd < 0) return false;
+        struct ::stat before{}, after{};
+        bool ok = ::fstat(fd, &before) == 0 && S_ISREG(before.st_mode) && before.st_size >= 0 && static_cast<std::uint64_t>(before.st_size) <= limit;
+        char buffer[65536];
+        while (ok) {
+            if (stop) { ok = false; break; }
+            const ssize_t n = ::read(fd, buffer, sizeof buffer);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 || (n > 0 && static_cast<std::uint64_t>(n) > limit - out.size())) { ok = false; break; }
+            if (!n) break;
+            out.append(buffer, static_cast<std::size_t>(n));
+        }
+        if (ok) ok = !stop && ::fstat(fd, &after) == 0 && S_ISREG(after.st_mode) && before.st_size == after.st_size &&
+                     static_cast<std::uint64_t>(after.st_size) == out.size();
+#if defined(__APPLE__)
+        if (ok) ok = before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec && before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec &&
+                     before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec && before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec;
+#else
+        if (ok) ok = before.st_mtim.tv_sec == after.st_mtim.tv_sec && before.st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
+                     before.st_ctim.tv_sec == after.st_ctim.tv_sec && before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
+#endif
+        if (::close(fd) != 0) ok = false;
+        if (!ok) out.clear();
+        return ok;
+    }
     bool write_small(const std::string& p, std::string_view data) override { return fs::write_atomic(fs::host(p), data); }
     bool stat(const std::string& p, fs::Entry& out) override { return fs::stat(fs::host(p), out); }
     bool list(const std::string& d, std::vector<fs::Entry>& out) override { return fs::list(fs::host(d), out); }

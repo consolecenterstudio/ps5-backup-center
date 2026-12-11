@@ -206,7 +206,7 @@ def version() -> dict:
 def build_fpkg() -> Path:
     """Paquets FPKG : notre façade Rust (engine/fpkg/pbc-fpkg) sur le code de Dump Forge (engine/third_party/fpkg), en
     bibliothèque statique pour la PS5. Rust 1.100.0 (celui que Dump Forge épingle), std reconstruite pour l'ABI FreeBSD 11."""
-    cargo = Path.home() / ".cargo/bin/cargo"
+    cargo = Path(os.environ.get("PBC_CARGO", str(Path.home() / ".cargo/bin/cargo")))
     env = dict(os.environ, RUSTUP_TOOLCHAIN="1.100.0", RUSTC_BOOTSTRAP="1", PS5_PAYLOAD_SDK=str(SDK),
                CARGO_TARGET_DIR=str(ROOT / "engine/out/fpkg-target"),
                # Aucun chemin du Mac dans le moteur livré (qa/scan_package.py) : les chemins des sources sont remplacés.
@@ -219,7 +219,7 @@ def build_fpkg() -> Path:
                    f"--remap-path-prefix={Path.home() / '.cargo'}=/crates"]),
                CC_x86_64_ps5_freebsd=str(SDK / "bin/prospero-clang"), AR_x86_64_ps5_freebsd=str(SDK / "bin/prospero-ar"),
                CFLAGS_x86_64_ps5_freebsd=f"--target=x86_64-sie-ps5 -mno-red-zone -femulated-tls -ffile-prefix-map={Path.home()}=/src")
-    env["PATH"] = str(Path.home() / ".cargo/bin") + os.pathsep + env.get("PATH", "")
+    env["PATH"] = str(cargo.parent) + os.pathsep + env.get("PATH", "")
     # pbc-rust : la seule bibliothèque Rust du moteur (paquets .pkg + lancement depuis un .pkg) ; ses bibliothèques à
     # glisser dans les jeux (out/injected) sont compilées d'abord, par nous (build-system/build_injected.sh).
     sh(["zsh", BS / "build_injected.sh"])
@@ -343,7 +343,7 @@ def build_engine(jobs: int) -> Path:
 
 def build_app(jobs: int) -> Path:
     """L'appli télé (eboot.bin) : affiche l'état du moteur et lui envoie les commandes (aucun scan, aucune copie elle-même)."""
-    srcs = ["app/src/gfx.cpp", "app/src/fonts.cpp", "app/src/i18n.cpp", "app/src/model.cpp", "app/src/ui.cpp", "app/src/ui_transfers.cpp", "app/src/ui_manage.cpp", "app/src/ui_synchro.cpp", "app/src/ui_downloads.cpp", "app/src/ui_where.cpp", "app/src/main_ps5.cpp", "app/src/audio.cpp",
+    srcs = ["app/src/gfx.cpp", "app/src/fonts.cpp", "app/src/i18n.cpp", "app/src/model.cpp", "app/src/ui.cpp", "app/src/ui_transfers.cpp", "app/src/ui_manage.cpp", "app/src/ui_synchro.cpp", "app/src/ui_native_sync.cpp", "app/src/ui_downloads.cpp", "app/src/ui_where.cpp", "app/src/main_ps5.cpp", "app/src/audio.cpp",
             "app/src/demo_renderer.cpp", "app/src/pbck_ui_memory.cpp", "app/src/pbck_language.cpp", "engine/src/core/json.cpp",
             "app/src/app_crt.cpp", "app/src/heap.cpp"]  # notre réserve mémoire à la place du runtime commun
     extra = [d for d in os.environ.get("APP2_DEFINES", "").split(",") if d] + [f'PBC_VERSION="{version()["version"]}"']

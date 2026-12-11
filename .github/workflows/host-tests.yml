@@ -1,0 +1,36 @@
+name: Host regression tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  authenticated-smb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build isolated authenticated Samba fixture
+        run: docker build -t pbc-smb-fixture -f engine/tests/smb-fixture/Dockerfile .
+      - name: SMB coordination and archive transfer with sanitizers
+        run: docker run --rm --init --network none pbc-smb-fixture
+  sync-profiles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run production sync profile tests
+        run: sh engine/tests/run-host-tests.sh
+      - name: Address and undefined behavior sanitizers
+        env:
+          SANITIZE: "1"
+        run: sh engine/tests/run-host-tests.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Native sync desktop and mobile browser flows
+        env:
+          PBC_UI_SCREENSHOTS: ${{ runner.temp }}/native-sync-ui
+        run: node engine/tests/native_web_test.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-sync-web-fixtures
+          path: ${{ runner.temp }}/native-sync-ui

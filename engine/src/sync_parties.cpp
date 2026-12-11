@@ -21,17 +21,9 @@
 #include "store/remotes.hpp"
 #include "tasks/tasks.hpp"
 #include "sync_parties.hpp"
+#include "sync_profiles.hpp"
 
 namespace pbc {
-
-namespace {
-std::string norm_id(std::string id) {  // « 0x14B0846B… » → « 14b0846b… »
-    if (id.rfind("0x", 0) == 0 || id.rfind("0X", 0) == 0) id = id.substr(2);
-    for (auto& c : id) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    const auto nz = id.find_first_not_of('0');
-    return nz == std::string::npos ? std::string() : id.substr(nz);
-}
-}  // namespace
 
 // Règle de décision (testée seule, tests/test_main.cpp). Journal connu : on compare à ce qui a été noté à la fin de
 // la dernière synchro (sinon une partie restaurée, datée du moment de la restauration, repartirait en boucle).
@@ -98,52 +90,16 @@ Json Engine::parties_plan(const std::string& peer) {
     // 3.2.64 : l'autre PS5 envoie seulement ses parties (sans la liste des copies) ; une ancienne version envoie tout.
     if (!link_->call(peer, "GET", "/api/v2/saves/overview?lite=1", Json(), there, err) || !there.is_object()) { out.set("error", "autre PS5 injoignable : " + err); return out; }
     const Json here = saves_overview();
-    // Comptes de la même personne présents sur les deux consoles (numéro PSN) : ses parties se comparent.
-    std::map<std::string, std::string> here_aid, there_aid;  // clé de compte → numéro PSN
-    std::map<std::string, std::string> here_user, there_user; // clé de compte → user_id
-    std::set<std::string> here_ids, there_ids;
-    for (const auto& a : here["accounts"].items()) if (a["on_console"].as_bool() && !norm_id(a["account_id"].as_string()).empty()) {
-        here_aid[a["key"].as_string()] = norm_id(a["account_id"].as_string()); here_user[a["key"].as_string()] = a["user_id"].as_string(); here_ids.insert(norm_id(a["account_id"].as_string())); }
-    for (const auto& a : there["accounts"].items()) if (a["on_console"].as_bool() && !norm_id(a["account_id"].as_string()).empty()) {
-        there_aid[a["key"].as_string()] = norm_id(a["account_id"].as_string()); there_user[a["key"].as_string()] = a["user_id"].as_string(); there_ids.insert(norm_id(a["account_id"].as_string())); }
-    // Compte choisi de chaque côté (réglage de cette synchro) ; sinon, la même personne PSN des deux côtés.
     const Json prefs0 = sync_prefs(peer);
     const std::string pick_here = prefs0["parties_here_account"].as_string(), pick_there = prefs0["parties_there_account"].as_string();
-    const bool picked = !pick_here.empty() && !pick_there.empty() && here_user.count(pick_here) && there_user.count(pick_there);
+    const bool picked = !pick_here.empty() && !pick_there.empty();
     {   // comptes proposés (pour le choix à l'écran)
-        Json ha = Json::array(), ta = Json::array();
-        for (const auto& a : here["accounts"].items()) if (a["on_console"].as_bool() && a["platform"].as_string() == "PS5") { Json x = Json::object(); x.set("key", a["key"]); x.set("name", a["name"]); x.set("user_id", a["user_id"]); ha.push(x); }
-        for (const auto& a : there["accounts"].items()) if (a["on_console"].as_bool() && a["platform"].as_string() == "PS5") { Json x = Json::object(); x.set("key", a["key"]); x.set("name", a["name"]); x.set("user_id", a["user_id"]); ta.push(x); }
-        out.set("here_accounts", ha); out.set("there_accounts", ta);
+        out.set("here_accounts", sync_profiles::account_choices(here)); out.set("there_accounts", sync_profiles::account_choices(there));
         out.set("here_account", picked ? pick_here : std::string()); out.set("there_account", picked ? pick_there : std::string());
         out.set("account_mode", picked ? "chosen" : "same_psn");
     }
-    struct Side { std::int64_t at = 0, play = -1; std::string acc, user, item; };
-    struct Row { std::string title, title_id; Side h, t; };
-    std::map<std::string, Row> rows;  // numéro PSN|jeu
-    auto take = [&](const Json& ov, const std::map<std::string, std::string>& aid, const std::map<std::string, std::string>& users, const std::set<std::string>& other, bool is_here) {
-        for (const auto& e : ov["entries"].items()) {
-            if (!e["console"].is_object() || e["status"].as_string() == "system") continue;  // sauvegardes système (LAPY, NPXS) : jamais
-            std::string pair;
-            if (picked) {  // compte choisi : seulement lui, de chaque côté
-                if (e["account"].as_string() != (is_here ? pick_here : pick_there)) continue;
-                pair = "choisi";
-            } else {
-                const auto a = aid.find(e["account"].as_string());
-                if (a == aid.end() || !other.count(a->second)) continue;
-                pair = a->second;
-            }
-            Row& r = rows[pair + "|" + e["title_id"].as_string()];
-            r.title_id = e["title_id"].as_string();
-            if (r.title.empty()) r.title = e["title"].as_string();
-            Side& s = is_here ? r.h : r.t;
-            s.at = e["console"]["mtime"].as_int();  // heure à laquelle le jeu a écrit sa partie
-            s.play = e["console"]["progress"]["play_time_seconds"].as_int(-1);  // temps de jeu noté dans la partie (si le jeu le dit)
-            s.acc = e["account"].as_string(); s.user = users.at(e["account"].as_string()); s.item = e["item"].as_string();
-        }
-    };
-    take(here, here_aid, here_user, there_ids, true);
-    take(there, there_aid, there_user, here_ids, false);
+    const Json rows = sync_profiles::peer_rows(here, there, prefs0, err);
+    if (!err.empty()) { out.set("error", err); return out; }
     const Json& prefs = prefs0;
     const Json journal = parties_journal(peer);
     std::set<std::string> followed;
@@ -154,28 +110,23 @@ Json Engine::parties_plan(const std::string& peer) {
     { Json fg; std::string e2; if (link_->call(peer, "GET", "/api/v2/app/foreground", Json(), fg, e2) && fg["game"].as_bool()) run_there = fg["title_id"].as_string(); }
     Json titles = Json::array();
     int need = 0, chosen = 0;
-    for (const auto& [k, r] : rows) {
-        Json t = Json::object();
-        t.set("title_id", r.title_id); t.set("title", r.title);
-        t.set("here_at", r.h.at); t.set("there_at", r.t.at);
-        t.set("here_account", r.h.acc); t.set("there_account", r.t.acc);
-        t.set("here_user", r.h.user); t.set("there_user", r.t.user);
-        t.set("here_item", r.h.item); t.set("there_item", r.t.item);
+    for (const auto& r : rows.items()) {
+        Json t = r;
+        const std::string tid = r["title_id"].as_string();
+        const std::string key = r["here_account"].as_string() + ">" + r["there_account"].as_string() + "|" + tid;
         // Même règle que la reprise d'une partie (takeover) : pas de partie d'un côté → l'autre ; plus de temps de jeu
         // → elle ; sinon la plus récente, à plus d'une minute près ; sinon c'est la même : on ne touche à rien.
-        const Json& rec = journal[r.h.acc + ">" + r.t.acc + "|" + r.title_id];
-        const PartiesDecision dec = parties_decide({r.h.at, r.h.play}, {r.t.at, r.t.play}, rec.is_object(), rec["here_at"].as_int(), rec["there_at"].as_int(),
-                                                   prefs["parties_resolve"][r.title_id].as_string());
+        const Json& rec = journal[key];
+        const PartiesDecision dec = parties_decide({r["here_at"].as_int(), r["here_play"].as_int(-1)}, {r["there_at"].as_int(), r["there_play"].as_int(-1)}, rec.is_object(), rec["here_at"].as_int(), rec["there_at"].as_int(),
+                                                   prefs["parties_resolve"][tid].as_string());
         const std::string st = dec.state, why = dec.reason;
         t.set("state", st);
         if (!why.empty()) t.set("reason", why);
         if (why == "both_played") t.set("conflict", true);
-        t.set("key", r.h.acc + ">" + r.t.acc + "|" + r.title_id);
-        if (r.h.play >= 0) t.set("here_play", r.h.play);
-        if (r.t.play >= 0) t.set("there_play", r.t.play);
-        const bool f = followed.count(r.title_id) > 0;
+        t.set("key", key);
+        const bool f = followed.count(tid) > 0;
         t.set("followed", f);
-        const bool running = (!run_here.empty() && run_here == r.title_id) || (!run_there.empty() && run_there == r.title_id);
+        const bool running = (!run_here.empty() && run_here == tid) || (!run_there.empty() && run_there == tid);
         t.set("running", running);
         chosen += f;
         need += f && st != "same" && st != "conflict";
@@ -194,6 +145,9 @@ Json Engine::parties_plan(const std::string& peer) {
 Json Engine::set_parties_prefs(const Json& body, std::string& error) {
     const std::string peer = body["peer"].as_string();
     if (peer.empty()) { error = "PS5 inconnue"; return Json(); }
+    if (!legacy_save_sync_allowed() && body.has("auto") && body["auto"].as_string() != "off") {
+        error = "native save sync manages automatic saves; use Sync before playing"; return Json();
+    }
     Json p = sync_prefs(peer);
     const bool apps = body["section"].as_string() == "apps", emu = body["section"].as_string() == "emu";
     const char* list_key = apps ? "apps_games" : emu ? "emu_games" : "parties_games";  // une liste par section (parties, applis, émulateurs)
@@ -242,6 +196,10 @@ Json Engine::set_parties_prefs(const Json& body, std::string& error) {
 Json Engine::parties_status() { std::lock_guard<std::mutex> l(sync_mu_); return parties_status_; }
 
 Json Engine::parties_start(const Json& body, std::string& error) {
+    std::lock_guard<std::recursive_mutex> legacy(legacy_sync_mu_);
+    if (!legacy_save_sync_allowed()) {
+        error = "native save sync owns automatic saves; use Sync before playing"; return Json();
+    }
     if (body["peer"].as_string().rfind("remote:", 0) == 0) return nas_parties_start(body, error);
     if (!link_) { error = "liaison indisponible"; return Json(); }
     const std::string peer = body["peer"].as_string();
@@ -255,6 +213,7 @@ Json Engine::parties_start(const Json& body, std::string& error) {
         const bool asked = body["one"].as_bool() && only.count(t["title_id"].as_string());
         if ((!t["followed"].as_bool() && !asked) || t["state"].as_string() == "same" || t["state"].as_string() == "conflict") continue;
         if (!only.empty() && !only.count(t["title_id"].as_string())) continue;
+        if (!sync_profiles::transfer_users_valid(t, true)) { error = "compte invalide pour cette partie"; return Json(); }
         if (t["running"].as_bool()) { error = msgf("« %s » est lancé : fermez le jeu d'abord (rien n'a été modifié)", t["title"].as_string()); return Json(); }
         jobs.push(t);
     }
@@ -316,16 +275,15 @@ Json Engine::parties_start(const Json& body, std::string& error) {
             if (up) {
                 if (j["there_at"].as_int()) {  // 1. version gardée : la partie de là-bas est sauvegardée là-bas avant d'être remplacée
                     set("step", "version");
-                    Json b = Json::object(), o;
-                    b.set("type", "backup"); b.set("item", j["there_item"]); b.set("account", j["there_account"]);
-                    Json parts = Json::array(); parts.push("save"); b.set("parts", parts);
+                    Json b = sync_profiles::backup_request(j, true), o;
                     ok = link_->call(peer, "POST", "/api/v2/tasks", b, o, err) && wait_peer(o["id"].as_string(), err);
                     if (!ok) err = msgf("sauvegarde de la partie remplacée impossible, rien n'a été modifié : %s", msg_text(err));
                 }
                 if (ok) {  // 2. la partie d'ici : copie vérifiée sur un disque de là-bas, puis restaurée sur le compte de là-bas
                     set("step", "copy");
                     std::string sid;
-                    ok = !peer_place.empty() && send_item("peer:" + peer + ":" + peer_place, j["here_item"].as_string(), true, "", j["here_account"].as_string(), j["there_user"].as_string(), sid, err);
+                    const Json b = sync_profiles::send_request(j, "peer:" + peer + ":" + peer_place, true);
+                    ok = !peer_place.empty() && send_item(b["place"].as_string(), b["item"].as_string(), true, "", b["account"].as_string(), b["user_id"].as_string(), sid, err);
                     if (peer_place.empty()) err = "aucun disque de l'autre PS5";
                     std::string remote;
                     for (int i = 0; ok && i < 900; ++i) {
@@ -340,14 +298,13 @@ Json Engine::parties_start(const Json& body, std::string& error) {
                 if (j["here_at"].as_int()) {  // 1. version gardée ici
                     set("step", "version");
                     std::string bid;
-                    { OriginScope by("sync"); ok = backup(j["here_item"].as_string(), {Part::save}, "", bid, err, j["here_account"].as_string()) && wait_local(bid, err); }
+                    const Json b = sync_profiles::backup_request(j, false);
+                    { OriginScope by("sync"); ok = backup(b["item"].as_string(), {Part::save}, "", bid, err, b["account"].as_string()) && wait_local(bid, err); }
                     if (!ok) err = msgf("sauvegarde de la partie remplacée impossible, rien n'a été modifié : %s", msg_text(err));
                 }
                 if (ok) {  // 2. l'autre PS5 envoie sa partie ici (copie vérifiée sur un disque d'ici) et la fait restaurer ici
                     set("step", "copy");
-                    Json b = Json::object(), o;
-                    b.set("place", "peer:" + link_id_ + ":" + here_place); b.set("item", j["there_item"]);
-                    b.set("account", j["there_account"]); b.set("user_id", j["here_user"]);
+                    Json b = sync_profiles::send_request(j, "peer:" + link_id_ + ":" + here_place, false), o;
                     ok = !here_place.empty() && link_->call(peer, "POST", "/api/v2/link/send-current-save", b, o, err);
                     const std::string sid = o["send"].as_string();
                     std::string local;
@@ -657,59 +614,19 @@ Json Engine::nas_parties_plan(const std::string& nas) {
     out.set("name", label);
     out.set("here_accounts", Json::array()); out.set("there_accounts", Json::array());
     out.set("here_account", ""); out.set("there_account", ""); out.set("account_mode", "same_psn");
-    // Ici : les parties sur la console, par compte (numéro PSN).
     const Json here = saves_overview();
-    std::map<std::string, std::string> acc_psn, acc_user;   // compte → numéro PSN, user_id
-    std::map<std::string, std::string> psn_acc;             // numéro PSN → compte d'ici (pour restaurer une partie absente ici)
-    for (const auto& a : here["accounts"].items()) {
-        if (!a["on_console"].as_bool() || a["platform"].as_string() != "PS5") continue;
-        const std::string id = norm_id(a["account_id"].as_string());
-        if (id.empty()) continue;
-        acc_psn[a["key"].as_string()] = id; acc_user[a["key"].as_string()] = a["user_id"].as_string();
-        if (!psn_acc.count(id)) psn_acc[id] = a["key"].as_string();
-    }
-    // Là-bas : la copie la plus récente de chaque jeu, pour chaque numéro PSN (y compris les dossiers « PS5 backup »
-    // faits hors de l'app : le résumé lit leur propriétaire et l'heure écrite par le jeu).
-    struct Copy { std::int64_t at = 0, play = -1; std::string bundle; };
-    std::map<std::string, Copy> nas_best;  // numéro PSN|jeu
     const Json sum = backups_summary("", false, true);  // réponse exacte, calcul partagé (un plan par NAS : sinon un calcul complet par appareil)
-    for (const auto& g : sum["games"].items())
-        for (const auto& c : g["copies"].items()) {
-            if (c["place"].as_string() != nas || !c["complete"].as_bool(true)) continue;
-            const std::string owner = norm_id(c["owner"].as_string());
-            const std::int64_t at = std::max(c["game_saved_at"].as_int(), c["save_mtime"].as_int());
-            if (owner.empty() || !at) continue;
-            Copy& b = nas_best[owner + "|" + g["title_id"].as_string()];
-            if (at > b.at) { b.at = at; b.play = c["play_time_seconds"].as_int(-1); b.bundle = c["bundle"].as_string(); }
-        }
-    struct Row { std::string title, tid, acc, user, item; std::int64_t at = 0, play = -1; };
-    std::map<std::string, Row> rows;  // numéro PSN|jeu
-    for (const auto& e : here["entries"].items()) {
-        if (!e["console"].is_object() || e["status"].as_string() == "system") continue;
-        const auto a = acc_psn.find(e["account"].as_string());
-        if (a == acc_psn.end()) continue;
-        Row& r = rows[a->second + "|" + e["title_id"].as_string()];
-        r.title = e["title"].as_string(); r.tid = e["title_id"].as_string(); r.acc = e["account"].as_string();
-        r.user = acc_user[r.acc]; r.item = e["item"].as_string();
-        r.at = e["console"]["mtime"].as_int(); r.play = e["console"]["progress"]["play_time_seconds"].as_int(-1);
-    }
-    // Une partie gardée sur le NAS pour un jeu installé ici mais jamais joué sur ce compte : elle peut venir.
-    std::map<std::string, std::pair<std::string, std::string>> installed;  // jeu → (élément, titre)
+    Json installed = Json::array();
     {
         MuGuard l(mu_, __FILE__, __LINE__);
-        for (const auto& it : items_) if ((it.kind == Kind::game_ps5 || it.kind == Kind::game_ps4) && !it.title_id.empty()) installed[it.title_id] = {it.key, it.title};
+        for (const auto& it : items_) if ((it.kind == Kind::game_ps5 || it.kind == Kind::game_ps4) && !it.title_id.empty()) {
+            Json x = Json::object(); x.set("key", it.key); x.set("title_id", it.title_id); x.set("title", it.title);
+            x.set("platform", it.kind == Kind::game_ps4 ? "PS4" : "PS5"); installed.push(x);
+        }
     }
-    std::map<std::string, std::string> names;
-    for (const auto& g : sum["games"].items()) names[g["title_id"].as_string()] = g["title"].as_string();
-    for (const auto& [k, c] : nas_best) {
-        if (rows.count(k)) continue;
-        const std::string psn = k.substr(0, k.find('|')), tid = k.substr(k.find('|') + 1);
-        const auto acc = psn_acc.find(psn);
-        const auto inst = installed.find(tid);
-        if (acc == psn_acc.end() || inst == installed.end()) continue;
-        Row& r = rows[k];
-        r.tid = tid; r.title = inst->second.second.empty() ? names[tid] : inst->second.second; r.acc = acc->second; r.user = acc_user[acc->second]; r.item = inst->second.first;
-    }
+    std::string err;
+    const Json rows = sync_profiles::nas_rows(here, sum, installed, nas, err);
+    if (!err.empty()) { out.set("error", err); return out; }
     const Json prefs = sync_prefs(nas);
     const Json journal = parties_journal(nas);
     std::set<std::string> followed;
@@ -718,26 +635,20 @@ Json Engine::nas_parties_plan(const std::string& nas) {
     { const Json fg = foreground_app(); if (fg["game"].as_bool()) run_here = fg["title_id"].as_string(); }
     Json titles = Json::array();
     int need = 0, chosen = 0;
-    for (const auto& [k, r] : rows) {
-        const Copy c = nas_best.count(k) ? nas_best.at(k) : Copy{};
-        Json t = Json::object();
-        t.set("title_id", r.tid); t.set("title", r.title);
-        t.set("here_at", r.at); t.set("there_at", c.at);
-        t.set("here_account", r.acc); t.set("here_user", r.user); t.set("here_item", r.item);
-        t.set("there_bundle", c.bundle);
-        const std::string key = r.acc + ">nas|" + r.tid;
+    for (const auto& r : rows.items()) {
+        Json t = r;
+        const std::string tid = r["title_id"].as_string();
+        const std::string key = r["here_account"].as_string() + ">nas|" + tid;
         const Json& rec = journal[key];
-        const PartiesDecision dec = parties_decide({r.at, r.play}, {c.at, c.play}, rec.is_object(), rec["here_at"].as_int(), rec["there_at"].as_int(),
-                                                   prefs["parties_resolve"][r.tid].as_string());
+        const PartiesDecision dec = parties_decide({r["here_at"].as_int(), r["here_play"].as_int(-1)}, {r["there_at"].as_int(), r["there_play"].as_int(-1)}, rec.is_object(), rec["here_at"].as_int(), rec["there_at"].as_int(),
+                                                   prefs["parties_resolve"][tid].as_string());
         t.set("state", dec.state);
         if (!dec.reason.empty()) t.set("reason", dec.reason);
         if (dec.reason == "both_played") t.set("conflict", true);
         t.set("key", key);
-        if (r.play >= 0) t.set("here_play", r.play);
-        if (c.play >= 0) t.set("there_play", c.play);
-        const bool f = followed.count(r.tid) > 0;
+        const bool f = followed.count(tid) > 0;
         t.set("followed", f);
-        t.set("running", !run_here.empty() && run_here == r.tid);
+        t.set("running", !run_here.empty() && run_here == tid);
         chosen += f;
         need += f && dec.state != "same" && dec.state != "conflict";
         titles.push(t);
@@ -755,6 +666,10 @@ Json Engine::nas_parties_plan(const std::string& nas) {
 }
 
 Json Engine::nas_parties_start(const Json& body, std::string& error) {
+    std::lock_guard<std::recursive_mutex> legacy(legacy_sync_mu_);
+    if (!legacy_save_sync_allowed()) {
+        error = "native save sync owns automatic saves; use Sync before playing"; return Json();
+    }
     const std::string nas = body["peer"].as_string();
     const Json plan = nas_parties_plan(nas);
     if (plan.has("error")) { error = plan["error"].as_string(); return Json(); }
@@ -766,6 +681,7 @@ Json Engine::nas_parties_start(const Json& body, std::string& error) {
         const bool asked = body["one"].as_bool() && only.count(t["title_id"].as_string());
         if ((!t["followed"].as_bool() && !asked) || t["state"].as_string() == "same" || t["state"].as_string() == "conflict") continue;
         if (!only.empty() && !only.count(t["title_id"].as_string())) continue;
+        if (!sync_profiles::transfer_users_valid(t, false)) { error = "compte invalide pour cette partie"; return Json(); }
         if (t["running"].as_bool()) { error = msgf("« %s » est lancé : fermez le jeu d'abord (rien n'a été modifié)", t["title"].as_string()); return Json(); }
         jobs.push(t);
     }
@@ -791,12 +707,14 @@ Json Engine::nas_parties_start(const Json& body, std::string& error) {
             std::int64_t here_now = j["here_at"].as_int(), there_now = j["there_at"].as_int();
             if (up) {  // une nouvelle copie sur le NAS (les précédentes restent : les sauvegardes gardent leurs versions)
                 set("step", "copy");
-                { OriginScope by("sync"); ok = backup(j["here_item"].as_string(), {Part::save}, nas, bid, err, j["here_account"].as_string()) && wait_task(*queue_, bid, err); }
+                const Json b = sync_profiles::backup_request(j, false, nas);
+                { OriginScope by("sync"); ok = backup(b["item"].as_string(), {Part::save}, nas, bid, err, b["account"].as_string()) && wait_task(*queue_, bid, err); }
                 if (ok) there_now = here_now;  // la copie porte l'heure écrite par le jeu
             } else {
                 if (j["here_at"].as_int()) {  // 1. la partie d'ici est d'abord gardée (sur un disque de la console)
                     set("step", "version");
-                    { OriginScope by("sync"); ok = backup(j["here_item"].as_string(), {Part::save}, "", bid, err, j["here_account"].as_string()) && wait_task(*queue_, bid, err); }
+                    const Json b = sync_profiles::backup_request(j, false);
+                    { OriginScope by("sync"); ok = backup(b["item"].as_string(), {Part::save}, "", bid, err, b["account"].as_string()) && wait_task(*queue_, bid, err); }
                     if (!ok) err = msgf("sauvegarde de la partie remplacée impossible, rien n'a été modifié : %s", msg_text(err));
                 }
                 if (ok) {  // 2. la copie du NAS est restaurée sur le compte d'ici (vérifiée, re-signée si besoin)
@@ -990,7 +908,10 @@ Json Engine::nas_apps_start(const Json& body, std::string& error) {
                     set("step", "install");
                     Json tk;
                     const std::string target = j["here_place"].as_string().empty() ? std::string("internal") : j["here_place"].as_string();
-                    ok = install_backup(here_place, name, target, "keep", "", tk, err, true, true);
+                    // A legacy app-depot archive may also contain a save. If
+                    // native sync claimed saves while this older job was in
+                    // flight, reject the whole install before it can restore.
+                    ok = install_backup(here_place, name, target, "keep", "", tk, err, true, true, legacy_save_sync_allowed());
                     for (const auto& t : tk.items()) if (ok) ok = wait_task(*queue_, t.as_string(), err);
                 }
             }
@@ -1033,6 +954,10 @@ Json Engine::parties_auto_last(const std::string& peer) {
 // et la cible réglée ainsi) ; la nuit (4 h – 6 h, heure de la console), une fois par jour, tous les jeux suivis.
 // Rien tant qu'un jeu est ouvert ni pendant une autre mise à niveau.
 void Engine::parties_auto_tick(const std::string& run, std::int64_t now) {
+    if (!legacy_save_sync_allowed()) {
+        auto_last_game_.clear(); auto_closed_.clear();
+        return;
+    }
     const bool game = !run.empty() && !pbc::is_ours(run);
     if (!auto_last_game_.empty() && auto_last_game_ != run) auto_closed_[auto_last_game_] = now;  // fermé (ou un autre lancé)
     auto_last_game_ = game ? run : std::string();
@@ -1054,6 +979,7 @@ void Engine::parties_auto_tick(const std::string& run, std::int64_t now) {
 }
 
 void Engine::parties_auto_run(const std::string& why, const std::string& only_tid) {
+    if (!legacy_save_sync_allowed()) return;
     OriginScope origin(why == "night" ? "auto:nuit" : "auto:fermeture");
     std::vector<std::string> targets;
     if (link_) {

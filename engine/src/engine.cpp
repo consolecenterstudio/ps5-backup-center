@@ -1,6 +1,7 @@
 #include "update/autostart.hpp"
 #include "core/ours.hpp"
 #include "engine.hpp"
+#include "sync_profiles.hpp"
 #include <mutex>
 #include <memory>
 #include <deque>
@@ -63,6 +64,7 @@
 #include "images/kraken_bridge.h"
 #include "images/pkg_install.hpp"
 #include "scan/recognizers/title_dir.hpp"
+#include "native_sync/legacy_handoff.hpp"
 
 #if defined(PBCK_PS5)
 extern "C" int sceSystemServiceParamGetString(int param_id, char* buf, std::size_t size);  // 6 : nom de la console
@@ -503,12 +505,14 @@ bool Engine::start() {
         return remotes_->open(id, err);
     };
     queue_->download_limit_kbps = [this] { return dl_rate_kbps(settings()); };  // Paramètres › Réseau : maximum, la nuit, pendant une partie
+    queue_->admit = [this](const tasks::Task& task, std::string& error) { return legacy_task_admitted(task, error); };
     queue_->on_finished = [this](const tasks::Task& t) {
         if (!t.request["remote"].as_string().empty()) { std::lock_guard<std::mutex> l(remote_index_mu_); remote_index_.erase(t.request["remote"].as_string()); }
         if (t.type == tasks::Type::import_switch && !t.request["check_only"].as_bool()) request_scan();
         // Rétention : garder les N dernières versions de cet élément sur ce disque (les versions protégées restent).
         // Rétention « garder N » d'un plan : sur le disque de la console comme sur le NAS et le nuage (règle 3).
-        if (t.type == tasks::Type::backup && t.state == tasks::State::done && t.request["keep"].as_int() > 0) {
+        if (t.type == tasks::Type::backup && t.state == tasks::State::done && t.request["keep"].as_int() > 0 &&
+            !native_archive_protected(t.request["remote"].as_string())) {
             const std::string place = !t.request["remote"].as_string().empty() ? t.request["remote"].as_string() : t.request["disk_id"].as_string();
             if (!place.empty() && place.rfind("peer:", 0) != 0)
             {
@@ -576,6 +580,9 @@ bool Engine::start() {
             restored_note(key, r);
         }
     }
+    native_sync_init();
+    const std::size_t paused_legacy = queue_->pause_unadmitted();
+    if (paused_legacy) log("native sync paused %zu queued legacy save restore(s) for local review", paused_legacy);
     queue_->start();
     fetcher_->set_enabled(settings_.covers_online);
     // Nouvelle jaquette téléchargée : on la pose sur l'élément et l'affichage se met à jour.
@@ -629,6 +636,19 @@ bool Engine::start() {
 
 void Engine::stop() {
     if (quit_.exchange(true)) return;
+    std::shared_ptr<native_sync::Controller> native;
+    {
+        std::unique_lock<std::mutex> lock(native_sync_mu_);
+        // Block new API work before stopping the controller. Do not hold this
+        // lock while joining: controller callbacks can finish queued work that
+        // consults the archive-retention guard.
+        native_sync_stopping_ = true;
+        native_sync_ready_ = false;
+        legacy_save_handoff_blocked_ = true;
+        native = native_sync_;
+        native_sync_cv_.wait(lock, [this] { return native_sync_calls_ == 0; });
+    }
+    if (native) native->stop();
     notify::set_filter(nullptr);
     writer_->stop();
     if (fetcher_) fetcher_->stop();
@@ -3675,7 +3695,13 @@ Json Engine::full_activate(const std::string& place_id, const std::string& bundl
 }
 
 bool Engine::full_restore(const std::string& place_id, const std::string& bundle, const std::vector<std::string>& cats,
-                          std::string& task_id, std::string& error, const Json& profiles, const Json& force_newer) {
+                          std::string& task_id, std::string& error, const Json& profiles, const Json& force_newer, bool local_reviewed) {
+    const bool restores_saves = std::find(cats.begin(), cats.end(), "saves") != cats.end();
+    std::unique_lock<std::recursive_mutex> legacy;
+    if (restores_saves && !local_reviewed) {
+        legacy = std::unique_lock<std::recursive_mutex>(legacy_sync_mu_);
+        if (!legacy_save_sync_allowed()) { error = "native save sync owns save transfers; use Sync before playing"; return false; }
+    }
     if (game_running_.load()) { error = "un jeu est lancé : fermez-le d'abord (jamais de restauration pendant une partie)"; return false; }
     Json m;
     if (!full_manifest(place_id, bundle, m, error)) return false;
@@ -3703,6 +3729,7 @@ bool Engine::full_restore(const std::string& place_id, const std::string& bundle
     req.safety_dir = fs::join(dir_, std::string("avant-restauration/") + stamp);  // l'état remplacé, gardé sur la console
     for (const auto& c : force_newer.items()) req.force_newer.push_back(c.as_string());
     req.overwrite = true;
+    req.legacy_manual_reviewed = local_reviewed;
     if (with_pbc) {
         const bool force = std::find(req.force_newer.begin(), req.force_newer.end(), "settings") != req.force_newer.end();
         const Json r = full_pbc_apply(pbc, same, force, m["created_unix"].as_int(), req.safety_dir);
@@ -3783,6 +3810,7 @@ bool Engine::full_restore(const std::string& place_id, const std::string& bundle
             r.set("title_id", tid);
             r.set("allow_resign", !same || dst != uid);
             r.set("state_dir", dir_);
+            if (local_reviewed) r.set("legacy_manual_reviewed", true);
             std::string title = tid, item_key = "title:" + tid;
             {
                 MuGuard l(mu_, __FILE__, __LINE__);
@@ -4515,7 +4543,13 @@ static std::string pbc_dir(std::string root) {
 
 
 bool Engine::restore(const std::string& place_id, const std::string& bundle_name, const std::vector<Part>& parts,
-                     const std::string& target, std::string& task_id, std::string& error, bool overwrite) {
+                     const std::string& target, std::string& task_id, std::string& error, bool overwrite, bool local_reviewed) {
+    const bool restores_saves = parts.empty() || std::find(parts.begin(), parts.end(), Part::save) != parts.end();
+    std::unique_lock<std::recursive_mutex> legacy;
+    if (restores_saves && !local_reviewed) {
+        legacy = std::unique_lock<std::recursive_mutex>(legacy_sync_mu_);
+        if (!legacy_save_sync_allowed()) { error = "native save sync owns save transfers; use Sync before playing"; return false; }
+    }
     if (place_id.rfind("remote:", 0) == 0) {
         store::Remote r;
         if (!remotes_->find(place_id, r)) { error = "appareil inconnu"; return false; }
@@ -4529,6 +4563,7 @@ bool Engine::restore(const std::string& place_id, const std::string& bundle_name
         req.parts = parts;
         req.target = target;
         req.overwrite = overwrite;
+        req.legacy_manual_reviewed = local_reviewed;
         req.remote_id = r.id;
         task_id = queue_->add_restore(req, bundle_name);
         return true;
@@ -4543,6 +4578,7 @@ bool Engine::restore(const std::string& place_id, const std::string& bundle_name
     req.parts = parts;
     req.target = target;
     req.overwrite = overwrite;  // remise à l'emplacement d'origine : écrase seulement sur demande explicite
+    req.legacy_manual_reviewed = local_reviewed;
     std::string text;
     Json m;
     std::string title = bundle_name;
@@ -4552,7 +4588,12 @@ bool Engine::restore(const std::string& place_id, const std::string& bundle_name
 }
 
 bool Engine::restore_save(const std::string& place_id, const std::string& bundle_name, const std::string& user_id, const std::string& title_id,
-                          bool allow_resign, std::string& task_id, std::string& error, bool check_only) {
+                          bool allow_resign, std::string& task_id, std::string& error, bool check_only, const std::string& source_user_id, bool local_reviewed) {
+    std::unique_lock<std::recursive_mutex> legacy;
+    if (!check_only && !local_reviewed) {
+        legacy = std::unique_lock<std::recursive_mutex>(legacy_sync_mu_);
+        if (!legacy_save_sync_allowed()) { error = "native save sync owns save transfers; use Sync before playing"; return false; }
+    }
     if (user_id.size() != 8 || user_id.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) { error = "compte invalide"; return false; }
     if (place_id.rfind("remote:", 0) == 0) {  // directement depuis le NAS : les images sont téléchargées par la tâche
         store::Remote rm;
@@ -4565,10 +4606,12 @@ bool Engine::restore_save(const std::string& place_id, const std::string& bundle
         r.set("remote", place_id);
         r.set("bundle", bundle_name.find('/') == std::string::npos ? fs::join(pbc_dir(root), bundle_name) : fs::join(root, bundle_name));
         r.set("user_id", user_id);
+        r.set("source_user_id", source_user_id);
         r.set("title_id", title_id);
         r.set("allow_resign", allow_resign);
         r.set("state_dir", dir_);
         r.set("check_only", check_only);
+        if (local_reviewed) r.set("legacy_manual_reviewed", true);
         std::string title = title_id, item_key = "title:" + title_id;
         {
             MuGuard l(mu_, __FILE__, __LINE__);
@@ -4601,10 +4644,12 @@ bool Engine::restore_save(const std::string& place_id, const std::string& bundle
     r.set("bundle", bundle);
     r.set("place", place_id);
     r.set("user_id", user_id);
+    r.set("source_user_id", source_user_id);
     r.set("title_id", title_id);
     r.set("allow_resign", allow_resign);
     r.set("state_dir", dir_);
     r.set("check_only", check_only);
+    if (local_reviewed) r.set("legacy_manual_reviewed", true);
     r.set("item_key", m["item"]["key"].as_string());
     task_id = queue_->add_restore_save(r, std::string(check_only ? "Vérifier · " : "Restaurer · ") + m["item"]["title"].as_string());
     return true;
@@ -4618,6 +4663,10 @@ bool Engine::inspect_save(const Json& body, std::string& task_id, std::string& e
     Json sources = Json::array();
     for (const auto& s : body["sources"].items()) {
         Json o = Json::object();
+        if (!s["source_user_id"].as_string().empty()) {
+            if (!sync_profiles::valid_user(s["source_user_id"].as_string())) { error = "invalid source profile"; return false; }
+            o.set("source_user_id", s["source_user_id"]);
+        }
         const std::string place_id = s["place"].as_string(), bundle = s["bundle"].as_string();
         if (s["kind"].as_string() == "console") {
             if (user_id.empty()) { error = "compte manquant pour la sauvegarde de la console"; return false; }
@@ -5166,6 +5215,7 @@ Json Engine::plans_json() {
 
 std::string Engine::save_plan(const Json& body, std::string& error) {
     plans::Plan p = plans::Plan::from_json(body);
+    if (native_archive_configured(p.place)) p.keep = 0;
     if (p.name.empty()) { error = "donnez un nom au plan"; return ""; }
     if (body["kind"].as_string() == "maintenance" && p.kind.empty()) { error = "automatisation inconnue (reboot, update_self, update_peers)"; return ""; }
     p.tries = p.stage = 0;
@@ -5377,7 +5427,7 @@ std::string console_key(const Json& c) {
 }  // namespace
 
 void Engine::apply_retention_at(const std::string& place_id, const std::string& item_key, int keep, const Json& parts, const std::string& marker) {
-    if (keep <= 0 || item_key.empty()) return;
+    if (keep <= 0 || item_key.empty() || native_archive_protected(place_id)) return;
     // B19 : une sauvegarde complète ne se retire que par son plan (marque « plan:<id> »), jamais une faite à la main.
     const bool full = item_key == "system:full-backup";
     if (full && marker.rfind("plan:", 0) != 0) return;
@@ -5428,7 +5478,7 @@ void Engine::apply_retention_at(const std::string& place_id, const std::string& 
 }
 
 void Engine::apply_retention(const std::string& folder, const std::string& item_key, int keep) {
-    if (keep <= 0) return;
+    if (keep <= 0 || native_archive_protected("")) return;
     const Json idx = backup::read_index(folder);
     struct V { std::string bundle; std::int64_t t; bool protect; };
     std::vector<V> versions;
@@ -6113,6 +6163,8 @@ Json Engine::player_action(const std::string& action, const Json& body, std::str
 
 bool Engine::send_save(const std::string& instance, const std::string& place_id, const std::string& bundle_name, const std::string& title_id,
                        const std::string& target_user, std::string& send_id, std::string& error) {
+    std::lock_guard<std::recursive_mutex> legacy(legacy_sync_mu_);
+    if (!legacy_save_sync_allowed()) { error = "native save sync owns save transfers; use Sync before playing"; return false; }
     if (!link_) { error = "liaison indisponible"; return false; }
     if (bundle_name.empty() || bundle_name.find("..") != std::string::npos || title_id.empty()) { error = "sauvegarde invalide"; return false; }
     // Où sont les images : un disque de la console, ou le NAS.
@@ -6150,7 +6202,9 @@ bool Engine::send_save(const std::string& instance, const std::string& place_id,
         sends_.set(send_id, s);
     }
     auto set = [this, send_id](const char* k, const Json& v) { std::lock_guard<std::mutex> l(sends_mu_); Json s = sends_[send_id]; s.set(k, v); sends_.set(send_id, s); };
-    std::thread([this, instance, remote_id, bundle_path, title_id, target_user, send_id, set] {
+    const auto reservation = legacy_transfer_reservation_locked();
+    std::thread([this, instance, remote_id, bundle_path, title_id, target_user, send_id, set, reservation] {
+        (void)reservation;  // Retain the handoff reservation through the remote restore request.
         const std::string staging = fs::join(fs::join(dir_, "link-send"), send_id);
         fs::remove_tree(fs::host(staging));
         fs::mkdirs(fs::host(staging));
@@ -6269,7 +6323,7 @@ static std::string install_format(const std::string& asked, const std::string& i
     return "keep";
 }
 
-bool Engine::install_backup(const std::string& place_id, const std::string& bundle_name, const std::string& target, const std::string& format, const std::string& user_id, Json& tasks, std::string& error, bool drop_copy, bool replace) {
+bool Engine::install_backup(const std::string& place_id, const std::string& bundle_name, const std::string& target, const std::string& format, const std::string& user_id, Json& tasks, std::string& error, bool drop_copy, bool replace, bool allow_save_restore, bool local_reviewed) {
     if (bundle_name.empty() || bundle_name.find("..") != std::string::npos || bundle_name.find('/') != std::string::npos) { error = "copie invalide"; return false; }
     Place place;
     if (!resolve_place(place_id, place, error)) return false;
@@ -6280,6 +6334,10 @@ bool Engine::install_backup(const std::string& place_id, const std::string& bund
     Json m;
     if (!fs::read(fs::host(fs::join(bundle, "manifest.json")), text) || !Json::parse(text, m)) { error = "copie illisible (manifeste)"; return false; }
     if (!fs::exists(fs::host(fs::join(bundle, "complete"))) && !fs::exists(fs::host(fs::join(bundle, "_pbc/complete")))) { error = "copie incomplète"; return false; }
+    const bool has_save = native_sync::archive_has_save_component(m);
+    // A paired legacy sender must not turn a game install into an unchecked
+    // live-save restore after the native workflow has taken ownership.
+    if (has_save && !allow_save_restore) { error = "native save sync owns incoming saves; use Sync before playing"; return false; }
     tasks = Json::array();
     std::string tid = m["item"]["title_id"].as_string();
     bool app = false;
@@ -6458,13 +6516,16 @@ bool Engine::install_backup(const std::string& place_id, const std::string& bund
         app = true;
     }
     // Sauvegarde : restaurée re-signée pour le compte de cette console (premier compte si non précisé).
-    bool has_save = false;
-    for (const auto& c : m["components"].items()) if (c["part"].as_string() == "save") has_save = true;
     if (has_save && !tid.empty()) {
+        std::unique_lock<std::recursive_mutex> legacy;
+        if (!local_reviewed) {
+            legacy = std::unique_lock<std::recursive_mutex>(legacy_sync_mu_);
+            if (!legacy_save_sync_allowed()) { error = "native save sync owns incoming saves; use Sync before playing"; return false; }
+        }
         std::string uid = user_id;
         if (uid.empty()) for (const auto& a : accounts::list()) { uid = a.user_id; break; }
         std::string id, e2;
-        if (uid.size() == 8 && restore_save(place_id, bundle_name, uid, tid, true, id, e2, false)) tasks.push(id);
+        if (uid.size() == 8 && restore_save(place_id, bundle_name, uid, tid, true, id, e2, false, "", local_reviewed)) tasks.push(id);
         else log("install_backup: save not restored: %s", e2.c_str());
     }
     if (!app && !has_save) { error = "rien à installer dans cette copie"; return false; }
@@ -6505,18 +6566,33 @@ bool Engine::send_game(const std::string& peer_place, const std::string& item_ke
 // (copie de la sauvegarde puis restauration là-bas sur le compte choisi, re-signée si l'identifiant diffère).
 bool Engine::send_item(const std::string& peer_place, const std::string& item_key, bool save_only, const std::string& format,
                        const std::string& account, const std::string& remote_user, std::string& send_id, std::string& error, bool keep_copy, bool replace) {
+    std::lock_guard<std::recursive_mutex> legacy(legacy_sync_mu_);
+    const bool legacy_allowed = legacy_save_sync_allowed();
+    if (save_only && !legacy_allowed) { error = "native save sync owns save transfers; use Sync before playing"; return false; }
     std::string inst, remote_place;
     if (!store::parse_peer_id(peer_place, inst, remote_place)) { error = "destination invalide"; return false; }
     if (!link_) { error = "liaison indisponible"; return false; }
-    std::string backup_id, title_id;
-    { MuGuard l(mu_, __FILE__, __LINE__); for (const auto& it : items_) if (it.key == item_key) { title_id = it.title_id; break; } }
+    Item item;
+    if (!find_item(item_key, item)) { error = "élément introuvable"; return false; }
+    std::string backup_id, title_id = item.title_id;
     if (save_only && title_id.empty()) { error = "jeu inconnu"; return false; }
-    if (!backup(item_key, save_only ? std::vector<Part>{Part::save} : std::vector<Part>{}, peer_place, backup_id, error, account)) return false;  // copie vérifiée vers le disque de l'autre
+    std::vector<Part> parts;
+    if (save_only) parts.push_back(Part::save);
+    else if (!legacy_allowed) {
+        for (const auto& component : item.components)
+            if (component.part != Part::save && std::find(parts.begin(), parts.end(), component.part) == parts.end()) parts.push_back(component.part);
+        if (parts.empty()) { error = "native save sync owns this save-only transfer; use Sync before playing"; return false; }
+    }
+    const std::string item_title = item.title;
+    bool legacy_archive_has_save = save_only;
+    for (const auto& component : item.components) legacy_archive_has_save = legacy_archive_has_save || component.part == Part::save;
+    legacy_archive_has_save = legacy_archive_has_save && legacy_allowed;
+    const auto reservation = legacy_archive_has_save ? legacy_transfer_reservation_locked() : std::shared_ptr<void>();
+    if (!backup_item(std::move(item), parts, peer_place, backup_id, error, account)) return false;  // copie vérifiée vers le disque de l'autre
     send_id = random_id(6);
     {
         Json s = Json::object();
-        std::string game = item_key;
-        { MuGuard l(mu_, __FILE__, __LINE__); for (const auto& it : items_) if (it.key == item_key) { game = it.title; break; } }
+        std::string game = item_title.empty() ? item_key : item_title;
         std::string peer = inst;
         const Json peers = link_->peers();
         for (const auto& p : peers.items()) if (p["instance"].as_string() == inst && !p["name"].as_string().empty()) peer = p["name"].as_string();
@@ -6529,7 +6605,8 @@ bool Engine::send_item(const std::string& peer_place, const std::string& item_ke
     }
     auto set = [this, send_id](const char* k, const Json& v) { std::lock_guard<std::mutex> l(sends_mu_); Json s = sends_[send_id]; s.set(k, v); sends_.set(send_id, s); };
     if (save_only) set("kind", "save");
-    std::thread([this, inst, remote_place, backup_id, format, save_only, title_id, remote_user, keep_copy, replace, set] {
+    std::thread([this, inst, remote_place, backup_id, format, save_only, title_id, remote_user, keep_copy, replace, reservation, set] {
+        (void)reservation;  // Keep native takeover from committing during this legacy transfer.
         // 1. La copie : on suit la tâche de backup (son avancement devient celui de l'envoi).
         std::string bundle;
         for (;;) {
@@ -6576,6 +6653,8 @@ bool Engine::send_item(const std::string& peer_place, const std::string& item_ke
 }
 
 bool Engine::restore_inbox(const std::string& transfer, const std::string& title_id, const std::string& user_id, std::string& task_id, std::string& error) {
+    std::lock_guard<std::recursive_mutex> legacy(legacy_sync_mu_);
+    if (!legacy_save_sync_allowed()) { error = "native save sync owns save transfers; use Sync before playing"; return false; }
     if (transfer.empty() || transfer.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos || title_id.empty()) { error = "envoi inconnu"; return false; }
     const std::string dir = fs::join(fs::join(dir_, "inbox"), transfer);
     if (!fs::exists(fs::host(dir))) { error = "envoi inconnu"; return false; }
@@ -6600,7 +6679,7 @@ bool Engine::restore_inbox(const std::string& transfer, const std::string& title
     return true;
 }
 
-Json Engine::takeover(const std::string& from, const std::string& user_id, const Json& titles, std::string& error) {
+Json Engine::takeover(const std::string& from, const std::string& user_id, const Json& titles, std::string& error, bool local_reviewed) {
     std::string id = from;
     if (id.rfind("0x", 0) == 0 || id.rfind("0X", 0) == 0) id = id.substr(2);
     for (auto& c : id) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -6643,7 +6722,12 @@ Json Engine::takeover(const std::string& from, const std::string& user_id, const
             if (running == g["title_id"].as_string()) o.set("skipped", "game_running");  // jamais pendant que le jeu tourne
             else {
                 std::string tid, err;
-                if (restore_save((*best)["place"].as_string(), (*best)["bundle"].as_string(), user_id, g["title_id"].as_string(), true, tid, err, false)) { o.set("task", tid); tasks.push(tid); }
+                std::unique_lock<std::recursive_mutex> legacy;
+                if (!local_reviewed) {
+                    legacy = std::unique_lock<std::recursive_mutex>(legacy_sync_mu_);
+                    if (!legacy_save_sync_allowed()) err = "native save sync owns save transfers; use Sync before playing";
+                }
+                if (err.empty() && restore_save((*best)["place"].as_string(), (*best)["bundle"].as_string(), user_id, g["title_id"].as_string(), true, tid, err, false, "", local_reviewed)) { o.set("task", tid); tasks.push(tid); }
                 else o.set("error", err);
             }
         }
@@ -7595,7 +7679,7 @@ Json Engine::saves_overview(bool include_ignored) {
     out.set("to_save", to_save_all);
     out.set("accounts", al);
     out.set("entries", el);
-    return out;
+    return sync_profiles::with_local_accounts(std::move(out), accounts::to_json(local_accounts));
 }
 
 bool Engine::authorized(const std::string& t) const {

@@ -337,6 +337,8 @@ std::vector<const Json*> Ui::sy_title_rows() const {
 }
 
 void Ui::input_synchro(std::uint32_t k) {
+    if (native_sync_view_) { native_sync_input(k); return; }
+    if (!sy_pick_ && (k & key::square)) { native_sync_view_ = true; native_sync_load(); return; }
     const auto devs = sy_devices();
     if (devs.empty()) return;
     sn_card_ = std::clamp(sn_card_, 0, static_cast<int>(devs.size()) - 1);
@@ -460,11 +462,13 @@ void Ui::input_synchro(std::uint32_t k) {
 }
 
 void Ui::draw_synchro(Surface& s) {
+    if (native_sync_view_) { native_sync_draw(s); return; }
     const int x = margin, w = 1920 - 2 * margin;
     load_sync_plans();  // relu ici aussi : un changement de jeux choisis se voit tout de suite
     if (sy_pick_) { draw_synchro_pick(s, x, w); return; }
     {
         draw_page_head(s, tr("Synchro"), tr("Vos appareils au même niveau, sans jamais rien recopier deux fois."));
+        s.text(font_, margin, 146, tr("Square: Native save sync / Sync before playing"), small, color::accent, w);
         if (!sync_acked().empty())  // « Pas maintenant » sur l'Accueil : le dire ici, avec la façon d'y revenir
             s.text(font_, margin, 184, tr("Carte de l'Accueil masquée : elle reviendra s'il y a du nouveau · Options : la réafficher"), small, color::accent, w);
     }

@@ -22,7 +22,8 @@ chmod +x $W/llvm-bin/llvm-config
 # Copie de travail des sources (leur build écrit dans out/ à côté du Makefile).
 rm -rf $W/src && cp -R $SRC $W/src
 cd $W/src
-PATH="$HOME/.cargo/bin:$W/llvm-bin:$PATH" PS5_PAYLOAD_SDK=$W/sdk LLVM_CONFIG=$W/llvm-bin/llvm-config RUSTUP_TOOLCHAIN=1.100.0 \
-  make OUT=out/release AMPR_MEM_REPORT=0 verify
+PBC_BUILD_CARGO=${PBC_CARGO:-$HOME/.cargo/bin/cargo}
+PATH="${PBC_BUILD_CARGO:h}:$W/llvm-bin:$PATH" PS5_PAYLOAD_SDK=$W/sdk LLVM_CONFIG=$W/llvm-bin/llvm-config RUSTUP_TOOLCHAIN=1.100.0 \
+  make OUT=out/release AMPR_MEM_REPORT=0 RUST_CARGO=$PBC_BUILD_CARGO verify
 cp out/release/libSceAmpr.sprx $ROOT/out/ampr/libSceAmpr.sprx
 shasum -a 256 $ROOT/out/ampr/libSceAmpr.sprx

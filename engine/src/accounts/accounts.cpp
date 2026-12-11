@@ -1,4 +1,5 @@
 #include "accounts/accounts.hpp"
+#include "accounts/identity.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -45,10 +46,6 @@ std::vector<Account> list() {
     std::vector<Account> out;
     std::vector<fs::Entry> users;
     if (!fs::list(fs::host(home), users)) return out;
-#if defined(PBCK_PS5)
-    static bool init = false;
-    if (!init) { init = true; (void)sceUserServiceInitialize(nullptr); }
-#endif
     for (const auto& u : users) {
         if (!u.dir || u.name.size() != 8 || u.name.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) continue;
         Account a;
@@ -56,22 +53,13 @@ std::vector<Account> list() {
         const std::string dir = fs::join(home, u.name);
         std::string name;
         if (fs::read(fs::host(fs::join(dir, "username.dat")), name, 256)) a.name = std::string(name.c_str());  // terminé par des zéros
-#if defined(PBCK_PS5)
-        const int uid = static_cast<int>(std::strtoul(u.name.c_str(), nullptr, 16));
-        // Compte pas activé (console neuve ou réinitialisée) : pas d'identifiant, rien d'autre n'est demandé.
-        // sceUserServiceGetNpOfflineAccountId n'est plus appelée : avec un compte sans identifiant, le moteur plantait au retour
-        // d'ici, pile remplie de zéros (3.2.0, console réinitialisée, 2026-11-25). Large tampon pour l'autre, par prudence.
-        alignas(8) unsigned char buf[512] = {0};
-        const int rc = sceUserServiceGetNpAccountId(uid, reinterpret_cast<std::uint64_t*>(buf));
-        std::uint64_t id = 0;
-        std::memcpy(&id, buf, sizeof id);
-        if (rc == 0 && id) { a.account_id = hex64(id); a.account_source = "np"; }
-        else log("accounts user=%s np_rc=0x%08x : compte pas activé", u.name.c_str(), static_cast<unsigned>(rc));
-#else
-        // Mac (essais) : un compte activé hors ligne, si ce fichier existe (« 0x… »).
-        std::string tid;
-        if (fs::read(fs::host(fs::join(dir, "pbc-test-account-id")), tid, 32) && tid.rfind("0x", 0) == 0) { a.account_id = tid.substr(0, 18); a.account_source = "offline"; }
-#endif
+        const auto identity = read_identity(a.user_id);
+        a.account_status = identity_status(identity.status);
+        a.account_read_result = identity.read_result;
+        if (identity.status != PBC_ID_UNKNOWN) {
+            a.account_id = hex64(identity.account_id);
+            a.account_source = "np";
+        }
         count_saves(fs::join(dir, "savedata_prospero"), false, a.ps5_saves, a.saves_bytes);
         count_saves(fs::join(dir, "savedata"), true, a.ps4_saves, a.saves_bytes);
         out.push_back(std::move(a));
@@ -82,8 +70,6 @@ std::vector<Account> list() {
 Json registry_slots() {
     Json out = Json::array();
 #if defined(PBCK_PS5)
-    // Utilisateur local (dossier /user/home/<id>) de chaque nom, pour relier un emplacement à son dossier.
-    std::vector<Account> users = list();
     for (int slot = 1; slot <= 16; ++slot) {
         const int off = (slot - 1) * 0x10000;
         char name[32] = {0};
@@ -100,7 +86,9 @@ Json registry_slots() {
         j.set("name", std::string(name));
         char b[24];
         std::snprintf(b, sizeof b, "%016llX", static_cast<unsigned long long>(aid));
-        j.set("account_id", ra >= 0 && aid ? std::string(b) : std::string());
+        j.set("account_id", ra >= 0 ? std::string(b) : std::string());
+        j.set("account_read_result", ra);
+        j.set("account_read_status", ra < 0 ? "unknown" : (aid ? "known_nonzero" : "confirmed_zero"));
         // Même identifiant, octets dans l'autre ordre (comme l'affichent Prospero Manager et Garlic SaveMgr).
         std::uint64_t rev = 0;
         for (int i = 0; i < 8; ++i) rev = (rev << 8) | ((aid >> (8 * i)) & 0xFF);
@@ -109,12 +97,11 @@ Json registry_slots() {
         j.set("flags", rf >= 0 ? static_cast<std::int64_t>(flags) : static_cast<std::int64_t>(-1));
         j.set("type", rt >= 0 ? std::string(type) : std::string());
         j.set("activated", rf >= 0 && flags == 0x1002 && rt >= 0 && std::string(type) == "np");
-        for (const auto& u : users) if (u.name == name) j.set("user_id", u.user_id);
         out.push(j);
     }
     log("accounts registry slots=%zu", out.size());
 #endif
-    return out;
+    return out.size() ? associate_registry_slots(out, to_json(list())) : out;
 }
 
 Json to_json(const std::vector<Account>& v) {
@@ -125,6 +112,11 @@ Json to_json(const std::vector<Account>& v) {
         j.set("name", x.name);
         j.set("account_id", x.account_id);
         j.set("account_source", x.account_source);
+        j.set("account_status", x.account_status);
+        j.set("account_read_result", x.account_read_result);
+        pbc_account_identity identity{}; identity.read_result = x.account_read_result;
+        identity.status = x.account_status == "known_nonzero" ? PBC_ID_NONZERO : x.account_status == "confirmed_zero" ? PBC_ID_CONFIRMED_ZERO : PBC_ID_UNKNOWN;
+        j.set("ownership", ownership_capability(identity));
         j.set("ps5_saves", static_cast<std::uint64_t>(x.ps5_saves));
         j.set("ps4_saves", static_cast<std::uint64_t>(x.ps4_saves));
         j.set("saves_bytes", x.saves_bytes);

@@ -65,11 +65,13 @@ public:
     // « Fichiers » (Transferts) : {src_place, src_dir, names[], dst_place, dst_dir, move} — voir files/files.hpp.
     std::string add_files(const Json& request, const std::string& title) { return add_typed(Type::files, request, title); }
     bool pause(const std::string& id);
-    bool resume(const std::string& id);
+    // `locally_reviewed` is set only by a local, explicit review action. It
+    // lets the engine distinguish it from an old paired-console retry.
+    bool resume(const std::string& id, bool locally_reviewed = false);
     bool cancel(const std::string& id);
     bool remove(const std::string& id);   // seulement une tâche terminée/échouée/annulée
     // « Passer en premier » : une tâche en attente part juste après celle qui tourne (celle-ci n'est pas interrompue).
-    bool first_in_line(const std::string& id);
+    bool first_in_line(const std::string& id, bool locally_reviewed = false);
     // « Vider la liste » : retire toutes les tâches de cet état (done, failed ou cancelled). Une copie « Fichiers »
     // dont les fichiers copiés peuvent encore être retirés reste (sinon on perdrait « Retirer les fichiers copiés »).
     bool clear(const std::string& state, int& removed, int& kept);
@@ -82,6 +84,9 @@ public:
     bool running(std::string& id, std::string& title) const;
     bool has_work() const;
     bool get(const std::string& id, Task& out) const;
+    // Persistently pauses queued work denied by the engine's current write
+    // policy. Called before the worker starts after a restart.
+    std::size_t pause_unadmitted();
     std::uint64_t revision() const { return revision_.load(); }
     std::uint64_t progress() const { return progress_.load(); }  // part de revision() due au seul avancement (octets, débit)
 
@@ -97,6 +102,10 @@ public:
     // l'attend (« en attente : une autre écriture dans ce dossier ») au lieu d'écrire en même temps qu'une remise ou une
     // suppression. nullptr : pas de verrou.
     std::function<std::recursive_timed_mutex*(const std::string& place_id)> folder_mu;
+    std::function<bool(const std::string&)> incoming_window_valid;
+    // Engine-owned admission for live writes. Returning false never fails or
+    // discards a task: it leaves it paused for an explicit reviewed action.
+    std::function<bool(const Task&, std::string& error)> admit;
 
 private:
     std::string add_typed(Type type, const Json& request, const std::string& title);

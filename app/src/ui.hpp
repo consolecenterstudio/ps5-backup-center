@@ -485,6 +485,22 @@ private:
     std::set<std::string> sy_pick_versions_;  // anciennes versions cochées (noms de copies)  // page Synchro : 0 = « Mettre à niveau », 1 = Sauvegardes, 2-5 = sections à venir
     void sy_run(const SyDev& d, int action);
     void input_synchro(std::uint32_t k);
+    void native_sync_get(const std::string& operation, std::function<void(const pbc::Json&)> done);
+    void native_sync_post(const std::string& operation, const pbc::Json& body, const std::function<void()>& done = nullptr);
+    void native_sync_load(bool refresh = false);
+    void native_sync_menu();
+    void native_sync_profiles();
+    void native_sync_pair(const pbc::Json& data, const pbc::Json& first);
+    void native_sync_setup();
+    void native_sync_row();
+    void native_sync_close();
+    void native_sync_input(std::uint32_t k);
+    void native_sync_draw(Surface& s);
+    bool native_sync_view_ = false, native_sync_loading_ = false, native_sync_heartbeat_ = false;
+    std::uint64_t native_sync_at_ = 0, native_sync_beat_at_ = 0;
+    int native_sync_selected_ = 0;
+    std::string native_sync_window_;
+    pbc::Json native_sync_status_, native_sync_plan_, native_sync_prefs_;
     void draw_synchro(Surface& s);
     void draw_synchro_pick(Surface& s, int x, int w);
     int sn_card_ = 0, sn_zone_ = 0, sn_btn_ = 0, sn_row_ = 0;

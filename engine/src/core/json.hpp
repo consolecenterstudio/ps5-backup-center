@@ -1,6 +1,7 @@
 // Valeur JSON minimale (sans exceptions) : lecture, écriture, accès typés.
 #pragma once
 #include <cstdint>
+#include <cmath>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -36,7 +37,10 @@ public:
     // Accès tolérants : valeur par défaut si le type ne correspond pas.
     bool as_bool(bool d = false) const { return type_ == Type::boolean ? bool_ : d; }
     double as_number(double d = 0) const { return type_ == Type::number ? num_ : d; }
-    std::int64_t as_int(std::int64_t d = 0) const { return type_ == Type::number ? static_cast<std::int64_t>(num_) : d; }
+    std::int64_t as_int(std::int64_t d = 0) const {
+        // Out-of-range floating-to-integer conversion is undefined for corrupt input.
+        return type_ == Type::number && std::isfinite(num_) && num_ >= -0x1p63 && num_ < 0x1p63 ? static_cast<std::int64_t>(num_) : d;
+    }
     const std::string& as_string() const { static const std::string empty; return type_ == Type::string ? str_ : empty; }
 
     // Objet

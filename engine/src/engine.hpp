@@ -32,6 +32,7 @@
 #include "store/remotes.hpp"
 #include "update/updater.hpp"
 #include "play/play.hpp"
+#include "native_sync/controller.hpp"
 
 namespace pbc {
 
@@ -165,6 +166,12 @@ std::string foreground_user_hex();
 
 class Engine {
 public:
+    Json native_sync_api(const std::string& method, const std::string& operation, const Json& body, std::string& error);
+    // Legacy timestamp-based save sync must not run beside a configured native workflow.
+    bool legacy_save_sync_allowed() const;
+    // A local user may still perform a reviewed manual restore. Network callers
+    // must use the native workflow once it owns save synchronization.
+    bool legacy_inbound_save_restore_allowed(bool local) const;
     // `state_dir` : dossier console de l'état du moteur, ex. /data/PPSA99950/engine2
     explicit Engine(std::string state_dir, std::string app_dir = "/data/homebrew/PPSA99950");
     ~Engine();
@@ -250,7 +257,7 @@ public:
     // « target » puis ShadowMountPlus l'inscrit ; sa sauvegarde est restaurée re-signée pour le compte de la console.
     // tasks : identifiants des tâches créées.
     // format : « auto » (selon le système), « keep » (tel quel), « ffpfsc » (compressé), « exfat » (image non compressée).
-    bool install_backup(const std::string& place, const std::string& bundle, const std::string& target, const std::string& format, const std::string& user_id, Json& tasks, std::string& error, bool drop_copy = false, bool replace = false);
+    bool install_backup(const std::string& place, const std::string& bundle, const std::string& target, const std::string& format, const std::string& user_id, Json& tasks, std::string& error, bool drop_copy = false, bool replace = false, bool allow_save_restore = true, bool local_reviewed = false);
     // Envoyer un jeu à une PS5 jumelée et l'y installer : copie vers son disque (« peer:<inst>:<disque> »), puis
     // installation demandée là-bas. Suivi dans les tâches (« Gex → PS5-Salon »).
     // Compatibilité (Backup Center : constat et avertissement, jamais de correctif — la gestion avancée est
@@ -268,7 +275,7 @@ public:
                    const std::string& account, const std::string& remote_user, std::string& send_id, std::string& error, bool keep_copy = false, bool replace = false);
     bool send_game(const std::string& peer_place, const std::string& item_key, const std::string& format, const std::string& remote_user, std::string& send_id, std::string& error, bool keep_copy = false, bool replace = false);
     bool restore_inbox(const std::string& transfer, const std::string& title_id, const std::string& user_id, std::string& task_id, std::string& error);
-    Json takeover(const std::string& from, const std::string& user_id, const Json& titles, std::string& error);
+    Json takeover(const std::string& from, const std::string& user_id, const Json& titles, std::string& error, bool local_reviewed = false);
     Json trash_list(const std::string& place_id, std::string& error);   // corbeille d'un appareil
     Json trash_delete(const Json& body, std::string& error);   // supprimer pour de bon (une version, ou toute la corbeille d'un endroit)
     Json trash_restore(const Json& body, std::string& error, bool reindex = true);  // reindex false : la remise d'un jour entier relit l'index une fois à la fin (3.2.64)           // {place, path} → remise en place
@@ -755,6 +762,22 @@ public:
     Json first_screen(const std::string& app, bool look);
     bool first_seen_add(const std::string& id);  // un écran passé (« Plus tard » compris), pour les deux applis
 private:
+    void native_sync_init();
+    bool native_archive_protected(const std::string& remote) const;
+    bool native_archive_configured(const std::string& remote) const;
+    void native_enforce_configured_retention();
+    bool legacy_task_admitted(const tasks::Task& task, std::string& error) const;
+    std::shared_ptr<void> legacy_transfer_reservation_locked();
+    bool native_sync_inspect(const Json& config, Json& result, const std::atomic<bool>& stop, std::string& error);
+    native_sync::TransferOps native_sync_operations(const Json& config, const std::function<bool()>& window, const std::atomic<bool>& stop);
+    bool native_sync_reconcile(const Json& config, const Json& active, const std::function<bool()>& window,
+                               const native_sync::Depot::Observation& observed, std::string& error);
+    mutable std::mutex native_sync_mu_;
+    std::condition_variable native_sync_cv_;
+    std::shared_ptr<native_sync::Controller> native_sync_;
+    bool native_sync_ready_ = false;
+    bool native_sync_stopping_ = false;
+    std::size_t native_sync_calls_ = 0;
     std::int64_t full_last_note(const tasks::Task& t);  // dernière sauvegarde complète réussie : date, endroit, coffre joint ; rend sa date (0 : plus ancienne)
     void full_last_verified(std::int64_t at, bool verified);  // le bilan lu (full_report) : « vérifiée » ou non, pour cette sauvegarde-là
     void full_last_load();
@@ -813,7 +836,7 @@ public:
     Json full_pbc_preview(const Json& x, bool same_console);
     Json full_pbc_apply(const Json& x, bool same_console, bool force, std::int64_t created, const std::string& safety_dir);
     bool full_restore(const std::string& place_id, const std::string& bundle, const std::vector<std::string>& categories,
-                      std::string& task_id, std::string& error, const Json& profiles = Json(), const Json& force_newer = Json());  // force_newer : « Remplacer quand même »
+                      std::string& task_id, std::string& error, const Json& profiles = Json(), const Json& force_newer = Json(), bool local_reviewed = false);  // force_newer : « Remplacer quand même »
     bool full_manifest(const std::string& place_id, const std::string& bundle, Json& manifest, std::string& error);
     Json full_activate(const std::string& place_id, const std::string& bundle, const std::string& name, std::string& error);
     Json full_details(const std::string& cat);  // avant la sauvegarde : calculé en arrière-plan, gardé 2 min
@@ -839,9 +862,9 @@ public:
     std::set<std::string> full_details_busy_;
     // Sauvegarde PS5 d'un backup remise sur un compte de la console (portage si allow_resign).
     bool restore_save(const std::string& place_id, const std::string& bundle_name, const std::string& user_id, const std::string& title_id,
-                      bool allow_resign, std::string& task_id, std::string& error, bool check_only = false);
+                      bool allow_resign, std::string& task_id, std::string& error, bool check_only = false, const std::string& source_user_id = "", bool local_reviewed = false);
     bool restore(const std::string& place_id, const std::string& bundle_name, const std::vector<Part>& parts,
-                 const std::string& target, std::string& task_id, std::string& error, bool overwrite = false);
+                 const std::string& target, std::string& task_id, std::string& error, bool overwrite = false, bool local_reviewed = false);
     // Comparaison de versions d'une sauvegarde PS5 par leur contenu (tâche « inspect_save », saves/inspect.hpp) :
     // body = {title_id, user_id, force?, sources:[{kind:"console"} | {place, bundle}]}.
     bool inspect_save(const Json& body, std::string& task_id, std::string& error);
@@ -1099,6 +1122,12 @@ private:
     std::atomic<bool> sync_running_{false}, sync_stop_{false};
     Json parties_status_ = Json::object();  // mise à niveau des parties actives en cours / dernière
     std::atomic<bool> parties_running_{false};
+    // Serializes legacy save-sync admission with native-workflow takeover.
+    std::recursive_mutex legacy_sync_mu_;
+    std::size_t legacy_sync_inflight_ = 0;
+    // Set before native setup is accepted and retained until native ownership
+    // is explicitly released. Queue admission reads it without lock inversion.
+    std::atomic<bool> legacy_save_handoff_blocked_{true};
     std::string auto_last_game_;                       // jeu ouvert au dernier relevé (synchro automatique)
     std::map<std::string, std::int64_t> auto_closed_;  // jeux fermés → heure (la partie part 1 min après)
     std::int64_t auto_night_day_ = 0;                  // jour (heure de la console) de la dernière synchro de nuit

@@ -1110,3 +1110,7 @@ button.sy-dev { display: flex; border-radius: 16px; } .sy-covers > .hint { width
 .first-ic { width: 40px; height: 40px; border-radius: 12px; background: var(--first); color: #fff; display: grid; place-items: center; font-weight: 700; }
 .first-done { color: var(--ok); white-space: nowrap; }
 @media (max-width: 520px) { .first-row { grid-template-columns: 40px 1fr; } .first-row > button, .first-row > .first-done { grid-column: 2; justify-self: start; } }
+.modal.native-sync > .dialog { width: min(1100px, 100%); overflow: auto; }
+.native-sync table { min-width: 680px; }
+.native-sync th, .native-sync td { padding: 12px 8px; vertical-align: top; text-align: start; }
+.native-sync code { overflow-wrap: anywhere; }
