@@ -49,6 +49,9 @@ typedef struct {
     int force;                  /* param.sfo illisible : continuer avec title_id / dir_name ci-dessous */
     const char *title_id;
     const char *dir_name;
+    const char *stage_root;      /* optional prepared files/database, no live install */
+    int strict_owner;            /* refuse ownership fallbacks before installing */
+    int allow_confirmed_zero;    /* internal validated test-profile path only */
 } gc_finish_options;
 
 typedef struct {
@@ -74,6 +77,9 @@ typedef struct {
     char main_title[128];
     char mount_point[256];
     uint64_t account_id;
+    uint32_t user_id;
+    int owner_fields_known;
+    int owner_parameters_valid;
     int sfo_ok;                 /* param.sfo lisible */
     int sfo_zeroed;
     int from_blob;              /* lu dans le bloc PS5PARAM */
@@ -95,6 +101,8 @@ void gc_startup_cleanup(void);
 
 /* Titre du jeu en cours (sceSystemServiceGetAppIdOfRunningBigApp) : 1 si un jeu tourne, 0 sinon. */
 int gc_running_title(char out[16]);
+/* -1 unknown, 0 confirmed idle, 1 application present. */
+int gc_probe_running_title(char out[16]);
 
 #ifdef __cplusplus
 }

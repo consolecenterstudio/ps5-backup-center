@@ -9,6 +9,7 @@
 // Une réponse « ok » prouve l'import, pas la progression : la validation finale se fait dans le jeu.
 #pragma once
 #include <atomic>
+#include <functional>
 #include <string>
 
 #include "backup/backup.hpp"
@@ -20,10 +21,16 @@ struct RestoreSaveRequest {
     std::string bundle;       // chemin console du .pbck
     std::string images_dir;   // ou : dossier d'images sdimg_* seules (ancienne sauvegarde, copie téléchargée d'un NAS)
     std::string user_id;      // compte cible (utilisateur local, hexadécimal)
+    std::string source_user_id;
     std::string title_id;     // jeu à restaurer (vide : tous ceux du backup)
     bool allow_resign = false;
     bool check_only = false;  // vérification seule : chaque image est lue puis démontée, rien n'est importé
     std::string state_dir;    // pour la copie de sécurité
+    std::string transaction_id;
+    std::string expected_receiving_state;
+    std::function<bool()> window_valid;
+    bool verified_transaction = false;
+    bool allow_confirmed_zero = false;
 };
 
 struct RestoreSaveResult {

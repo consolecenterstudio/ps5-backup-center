@@ -97,6 +97,7 @@ public:
     // l'attend (« en attente : une autre écriture dans ce dossier ») au lieu d'écrire en même temps qu'une remise ou une
     // suppression. nullptr : pas de verrou.
     std::function<std::recursive_timed_mutex*(const std::string& place_id)> folder_mu;
+    std::function<bool(const std::string&)> incoming_window_valid;
 
 private:
     std::string add_typed(Type type, const Json& request, const std::string& title);

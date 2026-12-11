@@ -166,7 +166,10 @@ public:
         if (!r) return false;
         out.clear();
         char buf[65536];
-        for (long n; (n = r->read(buf, sizeof buf)) > 0;) {
+        for (;;) {
+            const long n = r->read(buf, sizeof buf);
+            if (n < 0) return false;
+            if (!n) break;
             out.append(buf, static_cast<std::size_t>(n));
             if (out.size() > limit) return false;
         }
@@ -230,6 +233,39 @@ public:
 
     bool rename(const std::string& from, const std::string& to) override {
         return smb2_rename(ctx_, to_rel(from).c_str(), to_rel(to).c_str()) == 0;
+    }
+
+    bool native_coordination() const override { return true; }
+
+    bool create_exclusive(const std::string& path, std::string_view data, std::string& err) override {
+        // O_EXCL maps to SMB2_FILE_CREATE, not overwrite-if-present.
+        auto* file = smb2_open(ctx_, to_rel(path).c_str(), O_WRONLY | O_CREAT | O_EXCL);
+        if (!file) { err = "SMB exclusive creation failed; existing ownership must be reconciled"; return false; }
+        bool ok = true;
+        while (!data.empty()) {
+            const auto chunk = std::min<std::size_t>(data.size(), smb2_get_max_write_size(ctx_));
+            const int n = chunk ? smb2_write(ctx_, file, reinterpret_cast<const std::uint8_t*>(data.data()), static_cast<std::uint32_t>(chunk)) : -1;
+            if (n <= 0) { ok = false; break; }
+            data.remove_prefix(static_cast<std::size_t>(n));
+        }
+        if (ok && smb2_fsync(ctx_, file) != 0) ok = false;
+        if (smb2_close(ctx_, file) != 0) ok = false;
+        // A failed create/write leaves evidence, including uncertain lock ownership.
+        if (!ok) err = "SMB exclusive write/flush failed; reconciliation required";
+        return ok;
+    }
+
+    bool publish_immutable(const std::string& path, std::string_view data, const std::string& token, std::string& err) override {
+        if (token.empty() || token.find_first_not_of("0123456789abcdef") != std::string::npos) { err = "invalid publication owner token"; return false; }
+        const std::string temporary = fs::join(std::string(fs::dirname(path)), ".pending-" + token + "-" + random_id(16));
+        if (!create_exclusive(temporary, data, err)) return false;
+        std::string check;
+        if (!read_small(temporary, check, 16u << 20) || check != data) { err = "SMB publication readback failed"; return false; }
+        // Vendored libsmb2 sets FileRenameInformation.replace_if_exist=0.
+        // Publish a new generation; never unlink an old head or overwrite history.
+        if (!rename(temporary, path)) { err = "SMB immutable publication failed"; return false; }
+        if (!read_small(path, check, 16u << 20) || check != data) { err = "SMB published generation cannot be verified"; return false; }
+        return true;
     }
 
 private:

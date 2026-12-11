@@ -55,6 +55,10 @@ public:
     virtual bool remove(const std::string& path) = 0;
     // Renommer / déplacer sur le même appareil (sans copie). Faux si l'appareil ne sait pas le faire.
     virtual bool rename(const std::string&, const std::string&) { return false; }
+    // Native sync requires all three primitives. Other protocols remain unsupported.
+    virtual bool native_coordination() const { return false; }
+    virtual bool create_exclusive(const std::string&, std::string_view, std::string& err) { err = "exclusive creation unavailable"; return false; }
+    virtual bool publish_immutable(const std::string&, std::string_view, const std::string&, std::string& err) { err = "immutable publication unavailable"; return false; }
     // Reprendre un fichier commencé et gardé (Writer::keep) : écrit à la suite, `have` = octets déjà là. nullptr : rien à reprendre.
     virtual std::unique_ptr<Writer> resume(const std::string&, std::uint64_t& have, std::string&) { have = 0; return nullptr; }
     // Lire le début déjà gardé d'un fichier commencé (pour l'empreinte de la copie reprise).

@@ -14,6 +14,8 @@ struct Account {
     std::string name;         // username.dat
     std::string account_id;   // 0x… (vide si inconnu)
     std::string account_source;  // "np", "offline" ou ""
+    std::string account_status = "unknown";
+    int account_read_result = -1;
     unsigned ps5_saves = 0, ps4_saves = 0;
     std::uint64_t saves_bytes = 0;
 };
